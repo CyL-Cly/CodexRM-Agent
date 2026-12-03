@@ -142,7 +142,7 @@ func (a *Agent) robotThread(ctx context.Context, main *appserver.Client, clientI
 		profile = policy.Groups[group].wxProfile
 	}
 	wxid, mode, ok := wxThreadIdentity(policy, method, params)
-	localOneBot := clientID == oneBotClientID
+	localBot := clientID == oneBotClientID || clientID == qqBotClientID
 	delete(params, "oneBot")
 	delete(params, "wxId")
 	delete(params, "groupId")
@@ -183,10 +183,10 @@ func (a *Agent) robotThread(ctx context.Context, main *appserver.Client, clientI
 	historyKey, _ := params["wxHistoryKey"].(string)
 	delete(params, "wxHistoryKey")
 	delete(params, "dynamicTools")
-	if group != "" && !localOneBot && method == "thread/start" {
+	if group != "" && !localBot && method == "thread/start" {
 		params["dynamicTools"] = []any{wxHistoryTool()}
 	}
-	if localOneBot {
+	if localBot {
 		err = constrainRobotParamsLimit(method, params, cwd, backend, 1+maxOneBotImages)
 	} else {
 		err = constrainRobotParams(method, params, cwd, backend, group != "" && historyKey != "")
@@ -194,7 +194,7 @@ func (a *Agent) robotThread(ctx context.Context, main *appserver.Client, clientI
 	if err != nil {
 		return nil, err
 	}
-	groupTools := group != "" && backend == "tools" && !localOneBot
+	groupTools := group != "" && backend == "tools" && !localBot
 	if groupTools {
 		if err := a.constrainGroupTools(method, clientID, wxid, cwd, params); err != nil {
 			return nil, err
@@ -449,7 +449,7 @@ func (a *Agent) onTextNotification(raw json.RawMessage) {
 	if wasTainted {
 		return
 	}
-	a.invalidateOneBotThread(threadID)
+	a.invalidateLocalBotThread(threadID)
 	if owner != "" {
 		a.publishEvent(protocol.Envelope{Type: protocol.TypeServerMessage, ClientID: owner, Message: mustJSON(map[string]any{
 			"method": "codexrm/wx/textonly/blocked",

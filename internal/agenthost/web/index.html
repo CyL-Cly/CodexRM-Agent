@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CodexRM · Agent 设置</title><link rel="stylesheet" href="/styles.css"><script src="/navigation.js" defer></script><script src="/app.js" defer></script><script src="/phone-transfers.js" defer></script><script src="/providers.js" defer></script><script src="/onebot.js" defer></script><script src="/wx-panel.js" defer></script><script src="/wx-operations.js" defer></script><script src="/wx-contact-actions.js" defer></script></head>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>CodexRM · Agent 设置</title><link rel="stylesheet" href="/styles.css"><script src="/navigation.js" defer></script><script src="/app.js" defer></script><script src="/phone-transfers.js" defer></script><script src="/providers.js" defer></script><script src="/onebot.js" defer></script><script src="/qqbot.js" defer></script><script src="/wx-panel.js" defer></script><script src="/wx-operations.js" defer></script><script src="/wx-contact-actions.js" defer></script></head>
 <body>
 <header class="topbar">
   <button id="nav-toggle" class="icon-button" type="button" aria-controls="settings-nav" aria-expanded="false" hidden>
@@ -18,8 +18,9 @@
 <a class="nav-link" id="nav-phone-transfers" data-route="phone-transfers" href="?view=phone-transfers" hidden><span class="nav-icon" aria-hidden="true">⇅</span>文件传输助手</a>
 <a class="nav-link" data-route="providers" href="?view=providers"><span class="nav-icon" aria-hidden="true">◇</span>模型供应商</a>
 </div>
-  <div class="nav-group" id="nav-onebot" hidden><p class="nav-label">QQ 机器人</p>
-<a class="nav-link" data-route="onebot" href="?view=onebot"><span class="nav-icon" aria-hidden="true">◉</span>OneBot 11</a>
+  <div class="nav-group" id="nav-qq" hidden><p class="nav-label">QQ 机器人</p>
+<a class="nav-link" id="nav-qqbot" data-route="qqbot" href="?view=qqbot" hidden><span class="nav-icon" aria-hidden="true">◉</span>QQ 官方机器人</a>
+<a class="nav-link" id="nav-onebot" data-route="onebot" hidden href="?view=onebot"><span class="nav-icon" aria-hidden="true">◉</span>OneBot 11</a>
 </div>
   <div class="nav-group" id="nav-wx" hidden><p class="nav-label">微信机器人</p>
 <a class="nav-link" data-route="wx-overview" href="?view=wx-overview"><span class="nav-icon" aria-hidden="true">⊞</span>服务总览</a>
@@ -70,6 +71,30 @@
 <section class="card"><div class="section-title"><div><h2>生成配对码</h2><p class="hint">在远程网页输入配对码，或用另一台设备扫描二维码。</p></div><button id="pair" class="secondary" type="button">生成配对码</button></div>
 <div id="pair-result" class="pair-result" hidden><img id="qr" width="176" height="176" alt="扫描二维码配对"><div><p class="eyebrow">一次性配对码</p><p id="pair-code" class="pair-code"></p><p id="expires" class="hint"></p><div class="pair-actions"><button id="copy-code" class="secondary" type="button">复制配对码</button><a id="pair-link" target="_blank" rel="noreferrer">打开远程网页 ↗</a></div></div></div></section>
 <section class="card"><div class="section-title"><div><h2>已配对设备管理</h2><p class="hint">服务器自动移除超过 7 天未连接的设备；移除后需重新配对。</p></div><button id="refresh" class="text-button" type="button">刷新列表</button></div><div id="devices" class="devices"><p class="empty">保存连接配置后，可查看已配对的设备。</p></div></section>
+</div>
+<div data-page="qqbot" hidden>
+  <section class="card">
+    <div class="section-title"><div><h2>QQ 官方机器人</h2><p class="hint">通过 QQ 开放平台接入，无需 NapCat 或 OneBot。机器人凭据仅保存在这台 Agent 上。</p></div></div>
+    <p id="qqbot-status" role="status" class="status">正在读取状态…</p>
+    <p id="qqbot-error" role="alert" class="hint"></p>
+    <p id="qqbot-app-id" class="hint" hidden></p>
+    <ol>
+      <li>点击「生成绑定二维码」，用手机 QQ 扫码。</li>
+      <li>在腾讯官方页面选择「创建新机器人」或选择已有机器人，再确认绑定。也可以先在 <a href="https://q.qq.com/" target="_blank" rel="noopener noreferrer">QQ 开放平台</a> 创建。</li>
+      <li>显示「已连接」后，在 QQ 中私聊机器人，发送 <code>/help</code> 开始使用。</li>
+    </ol>
+    <p class="hint">仅允许本次扫码的 QQ 账号使用，当前只支持私聊文字和 Codex 仅文本模式，不执行工作区工具。</p>
+    <div class="form-footer">
+      <button id="qqbot-start" type="button" class="primary">生成绑定二维码</button>
+      <button id="qqbot-cancel" type="button" class="secondary" hidden>取消扫码</button>
+      <button id="qqbot-unbind" type="button" class="secondary" hidden>解除本机绑定</button>
+    </div>
+    <div id="qqbot-scan" hidden>
+      <p id="qqbot-scan-status" role="status" class="hint"></p>
+      <img id="qqbot-qr" width="256" height="256" alt="手机 QQ 扫码绑定二维码" hidden>
+      <p><a id="qqbot-scan-link" target="_blank" rel="noopener noreferrer" hidden>打开腾讯扫码连接页面</a></p>
+    </div>
+  </section>
 </div>
 <div data-page="onebot" hidden>
 <section class="card">

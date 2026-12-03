@@ -16,6 +16,7 @@ import (
 	"github.com/CyL-Cly/CodexRM-Agent/internal/appserver"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/clientconfig"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/onebot"
+	"github.com/CyL-Cly/CodexRM-Agent/internal/qqbot"
 )
 
 type oneBotSession struct {
@@ -29,9 +30,16 @@ type oneBotSession struct {
 	Loaded    bool      `json:"-"`
 }
 
+// A reply target keeps the incoming platform message ID with the conversation
+// that caused it. QQ Open Platform IDs are opaque strings, not OneBot numbers.
+type botReplyTarget struct {
+	onebot.Target
+	qq *qqbot.Message
+}
+
 type oneBotConversation struct {
 	key      string
-	target   onebot.Target
+	target   botReplyTarget
 	actor    string
 	group    string
 	revision string
@@ -55,7 +63,7 @@ type oneBotTurn struct {
 	TurnID        string
 	StopRequested bool
 	Conversation  oneBotConversation
-	Target        onebot.Target
+	Target        botReplyTarget
 	ReplyTo       int64
 	Cancel        context.CancelFunc
 	Order         []string
@@ -63,7 +71,7 @@ type oneBotTurn struct {
 }
 
 type oneBotReply struct {
-	target  onebot.Target
+	target  botReplyTarget
 	text    string
 	replyTo int64
 }
@@ -74,6 +82,7 @@ type oneBotRuntime struct {
 	settings  OneBotSettings
 	revisions map[string]string
 	client    *onebot.Client
+	qqClient  *qqbot.Client
 	ctx       context.Context
 	cancel    context.CancelFunc
 	done      chan struct{}
@@ -86,6 +95,20 @@ type oneBotRuntime struct {
 	slots    chan struct{}
 	sessions map[string]*oneBotSession
 	active   map[string]*oneBotTurn
+}
+
+func (r *oneBotRuntime) clientID() string {
+	if r.qqClient != nil {
+		return qqBotClientID
+	}
+	return oneBotClientID
+}
+
+func (r *oneBotRuntime) label() string {
+	if r.qqClient != nil {
+		return "QQ 官方机器人"
+	}
+	return "OneBot 11"
 }
 
 func (a *Agent) startOneBot(parent context.Context, app *appserver.Client, settings OneBotSettings) (returnErr error) {
@@ -161,6 +184,15 @@ func (a *Agent) stopOneBotLocked() {
 	if r == nil {
 		return
 	}
+	a.stopLocalBot(r)
+	a.oneBotMu.Lock()
+	if a.oneBot == r {
+		a.oneBot = nil
+	}
+	a.oneBotMu.Unlock()
+}
+
+func (a *Agent) stopLocalBot(r *oneBotRuntime) {
 	r.cancel()
 	r.mu.Lock()
 	active := make(map[string]*oneBotTurn, len(r.active))
@@ -171,10 +203,14 @@ func (a *Agent) stopOneBotLocked() {
 	for _, turn := range active {
 		turn.Cancel()
 	}
-	select {
-	case <-r.done:
-	case <-time.After(3 * time.Second):
-		log.Print("OneBot shutdown timed out")
+	if r.qqClient != nil {
+		<-r.done // The QQ client stops all dispatch when its context is canceled.
+	} else {
+		select {
+		case <-r.done:
+		case <-time.After(3 * time.Second):
+			log.Print("OneBot shutdown timed out")
+		}
 	}
 	// Let a canceled turn/start settle before inspecting the thread. appserver
 	// cancellation stops waiting for the RPC, not necessarily the remote turn.
@@ -216,11 +252,6 @@ func (a *Agent) stopOneBotLocked() {
 		a.wxMu.Unlock()
 		r.saveSessions()
 	}
-	a.oneBotMu.Lock()
-	if a.oneBot == r {
-		a.oneBot = nil
-	}
-	a.oneBotMu.Unlock()
 }
 
 // interruptOneBotTurn uses the runtime's verified ownership, not the sender's
@@ -234,7 +265,7 @@ func (a *Agent) interruptOneBotTurn(ctx context.Context, r *oneBotRuntime, turn 
 	if threadID == "" {
 		return nil
 	}
-	owned, err := a.ownThread(oneBotClientID, identity, threadID)
+	owned, err := a.ownThread(r.clientID(), identity, threadID)
 	if err != nil {
 		return err
 	}
@@ -250,7 +281,7 @@ func (a *Agent) interruptOneBotTurn(ctx context.Context, r *oneBotRuntime, turn 
 	if turnID == "" {
 		// The RPC response may have been canceled after Codex accepted the turn.
 		// Resolve the active turn from the owned thread instead of dropping stop.
-		raw, readErr := a.callThread(ctx, target, oneBotClientID, "thread/read", map[string]any{"threadId": threadID, "includeTurns": true})
+		raw, readErr := a.callThread(ctx, target, r.clientID(), "thread/read", map[string]any{"threadId": threadID, "includeTurns": true})
 		if readErr != nil {
 			return readErr
 		}
@@ -270,12 +301,12 @@ func (a *Agent) interruptOneBotTurn(ctx context.Context, r *oneBotRuntime, turn 
 			if candidate.ID == "" || (candidate.Status != "inProgress" && candidate.Status != "running") {
 				continue
 			}
-			_, interruptErr := a.callThread(ctx, target, oneBotClientID, "turn/interrupt", map[string]any{"threadId": threadID, "turnId": candidate.ID})
+			_, interruptErr := a.callThread(ctx, target, r.clientID(), "turn/interrupt", map[string]any{"threadId": threadID, "turnId": candidate.ID})
 			errs = append(errs, interruptErr)
 		}
 		return errors.Join(errs...)
 	}
-	_, err = a.callThread(ctx, target, oneBotClientID, "turn/interrupt", map[string]any{"threadId": threadID, "turnId": turnID})
+	_, err = a.callThread(ctx, target, r.clientID(), "turn/interrupt", map[string]any{"threadId": threadID, "turnId": turnID})
 	return err
 }
 
@@ -317,16 +348,25 @@ func (a *Agent) notifyOneBot(raw json.RawMessage) {
 	}
 }
 
-func (a *Agent) invalidateOneBotThread(threadID string) {
+func (a *Agent) invalidateLocalBotThread(threadID string) {
 	if threadID == "" {
 		return
 	}
 	a.oneBotMu.RLock()
 	r := a.oneBot
 	a.oneBotMu.RUnlock()
-	if r == nil {
-		return
+	if r != nil {
+		r.invalidateThread(threadID)
 	}
+	a.qqBotMu.RLock()
+	qq := a.qqBot
+	a.qqBotMu.RUnlock()
+	if qq != nil {
+		qq.invalidateThread(threadID)
+	}
+}
+
+func (r *oneBotRuntime) invalidateThread(threadID string) {
 	removed := false
 	r.mu.Lock()
 	for key, session := range r.sessions {
@@ -342,6 +382,9 @@ func (a *Agent) invalidateOneBotThread(threadID string) {
 }
 
 func (a *Agent) robotAdmin(clientID, wxid string) bool {
+	if clientID == qqBotClientID {
+		return false
+	}
 	if clientID != oneBotClientID {
 		return a.wxAdmin(clientID, wxid)
 	}
@@ -382,7 +425,7 @@ func (a *Agent) SendOneBotTest(ctx context.Context, target onebot.Target, text s
 	if (target.UserID <= 0) == (target.GroupID <= 0) {
 		return errors.New("测试消息必须且只能指定一个私聊 QQ 号或群号")
 	}
-	return r.sendText(ctx, target, text, 0)
+	return r.sendText(ctx, botReplyTarget{Target: target}, text, 0)
 }
 
 func (r *oneBotRuntime) loadSessions() error {
@@ -412,7 +455,7 @@ func (r *oneBotRuntime) loadSessions() error {
 		}
 		session.Loaded = false
 		r.sessions[key] = session
-		r.agent.rememberWxThread(session.ThreadID, oneBotClientID, session.Identity, session.Backend, session.Profile)
+		r.agent.rememberWxThread(session.ThreadID, r.clientID(), session.Identity, session.Backend, session.Profile)
 	}
 	return nil
 }
@@ -427,7 +470,7 @@ func (r *oneBotRuntime) saveSessions() {
 	}
 	r.mu.Unlock()
 	if err := clientconfig.WriteJSON(r.statePath, saved); err != nil {
-		log.Printf("save OneBot sessions: %v", err)
+		log.Printf("save %s sessions: %v", r.label(), err)
 	}
 }
 
@@ -447,16 +490,23 @@ func (r *oneBotRuntime) handleEvent(ctx context.Context, event onebot.Event) {
 	if !ok {
 		return
 	}
+	r.dispatchMessage(conversation, event, message)
+}
+
+func (r *oneBotRuntime) dispatchMessage(c oneBotConversation, event onebot.Event, message onebot.Message) {
+	if r.ctx.Err() != nil {
+		return
+	}
 	select {
 	case r.slots <- struct{}{}:
 		r.workers.Add(1)
 		go func() {
 			defer r.workers.Done()
 			defer func() { <-r.slots }()
-			r.handleMessage(conversation, event, message)
+			r.handleMessage(c, event, message)
 		}()
 	default:
-		log.Printf("OneBot message worker limit reached; dropping message %d", event.MessageID)
+		log.Printf("%s message worker limit reached", r.label())
 	}
 }
 
@@ -492,7 +542,7 @@ func (r *oneBotRuntime) handleRequest(ctx context.Context, event onebot.Event) {
 
 func (r *oneBotRuntime) conversation(event onebot.Event, message onebot.Message) (oneBotConversation, onebot.Message, bool) {
 	actor := strconv.FormatInt(event.UserID, 10)
-	c := oneBotConversation{target: onebot.Target{UserID: event.UserID}, actor: actor}
+	c := oneBotConversation{target: botReplyTarget{Target: onebot.Target{UserID: event.UserID}}, actor: actor}
 	switch event.MessageType {
 	case "private":
 		if event.GroupID != 0 {
@@ -524,7 +574,7 @@ func (r *oneBotRuntime) conversation(event onebot.Event, message onebot.Message)
 		}
 		c.group = groupID
 		c.revision = r.revisions[groupID]
-		c.target = onebot.Target{GroupID: event.GroupID}
+		c.target = botReplyTarget{Target: onebot.Target{GroupID: event.GroupID}}
 		c.admin = slices.Contains(group.Admins, actor)
 		if group.Session == "shared" {
 			c.key = "g:" + groupID
@@ -562,7 +612,11 @@ func (r *oneBotRuntime) handleMessage(c oneBotConversation, event onebot.Event, 
 		return
 	}
 	if strings.TrimSpace(oneBotReadableText(message)) == "" && len(message.Images()) == 0 {
-		_ = r.sendText(r.ctx, c.target, "请发送文字或图片；发送 /help 查看会话命令。", event.MessageID)
+		text := "请发送文字或图片；发送 /help 查看会话命令。"
+		if r.qqClient != nil {
+			text = "目前只支持文字；发送 /help 查看会话命令。"
+		}
+		_ = r.sendText(r.ctx, c.target, text, event.MessageID)
 		return
 	}
 	r.startTurn(c, event, message)
@@ -592,9 +646,17 @@ func (r *oneBotRuntime) handleCommand(c oneBotConversation, event onebot.Event, 
 	}
 	switch command {
 	case "help":
+		if r.qqClient != nil {
+			_ = r.sendText(r.ctx, c.target, "CodexRM · QQ 官方机器人\n直接发送文字开始对话。\n/new：新建会话\n/stop：停止任务\n/status：查看状态\n/id：查看 OpenID", event.MessageID)
+			return
+		}
 		_ = r.sendText(r.ctx, c.target, "CodexRM OneBot 11\n直接发送文字或图片开始对话。\n/new 或 /reset：新建会话\n/stop：停止当前任务\n/status：查看会话与任务状态\n/id：查看 QQ、群和会话标识\n群聊默认只响应 @机器人；共享群会话的停止和重置仅管理员可用。", event.MessageID)
 	case "id":
-		_ = r.sendText(r.ctx, c.target, fmt.Sprintf("QQ：%s\n会话：%s\n权限：%s", c.actor, c.key, c.mode), event.MessageID)
+		label := "QQ"
+		if r.qqClient != nil {
+			label = "QQ OpenID"
+		}
+		_ = r.sendText(r.ctx, c.target, fmt.Sprintf("%s：%s\n会话：%s\n权限：%s", label, c.actor, c.key, c.mode), event.MessageID)
 	case "status":
 		r.mu.Lock()
 		thread, turn := "尚未创建", "无运行中任务"
@@ -629,7 +691,7 @@ func (r *oneBotRuntime) handleCommand(c oneBotConversation, event onebot.Event, 
 			r.agent.wxMu.Unlock()
 		}
 		r.saveSessions()
-		_ = r.sendText(r.ctx, c.target, "已清除当前 OneBot 会话绑定；下一条消息将创建新 Codex 会话。", event.MessageID)
+		_ = r.sendText(r.ctx, c.target, "已清除当前会话绑定；下一条消息将创建新 Codex 会话。", event.MessageID)
 	case "stop":
 		r.stopTurn(c, event.MessageID)
 	}
@@ -667,7 +729,7 @@ func (r *oneBotRuntime) startTurn(c oneBotConversation, event onebot.Event, mess
 		r.saveSessions()
 	}
 	if session == nil {
-		raw, callErr := r.agent.robotThread(ctx, r.app, oneBotClientID, "thread/start", copyOneBotParams(params))
+		raw, callErr := r.agent.robotThread(ctx, r.app, r.clientID(), "thread/start", copyOneBotParams(params))
 		if callErr != nil {
 			r.failTurn(c.key, turn, callErr)
 			return
@@ -692,7 +754,7 @@ func (r *oneBotRuntime) startTurn(c oneBotConversation, event onebot.Event, mess
 	} else if !session.Loaded {
 		resume := c.params()
 		resume["threadId"] = session.ThreadID
-		if _, callErr := r.agent.robotThread(ctx, r.app, oneBotClientID, "thread/resume", resume); callErr != nil {
+		if _, callErr := r.agent.robotThread(ctx, r.app, r.clientID(), "thread/resume", resume); callErr != nil {
 			r.failTurn(c.key, turn, callErr)
 			return
 		}
@@ -718,7 +780,7 @@ func (r *oneBotRuntime) startTurn(c oneBotConversation, event onebot.Event, mess
 		r.finishPendingStop(c.key, turn)
 		return
 	}
-	raw, err := r.agent.robotThread(ctx, r.app, oneBotClientID, "turn/start", params)
+	raw, err := r.agent.robotThread(ctx, r.app, r.clientID(), "turn/start", params)
 	if err != nil {
 		r.failTurn(c.key, turn, err)
 		return
@@ -971,13 +1033,13 @@ func (r *oneBotRuntime) deliverReplies() {
 			err := r.sendText(ctx, reply.target, reply.text, reply.replyTo)
 			cancel()
 			if err != nil && r.ctx.Err() == nil {
-				log.Printf("OneBot reply delivery: %v", err)
+				log.Printf("%s reply delivery: %v", r.label(), err)
 			}
 		}
 	}
 }
 
-func (r *oneBotRuntime) sendText(ctx context.Context, target onebot.Target, text string, replyTo int64) error {
+func (r *oneBotRuntime) sendText(ctx context.Context, target botReplyTarget, text string, replyTo int64) error {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return nil
@@ -987,10 +1049,29 @@ func (r *oneBotRuntime) sendText(ctx context.Context, target onebot.Target, text
 		limit = defaultOneBotMessageLen
 	}
 	chunks := splitOneBotText(text, limit)
+	if r.qqClient != nil {
+		if target.qq == nil {
+			return errors.New("QQ 官方机器人只能回复已授权的私聊消息")
+		}
+		// Cap passive replies instead of making an unsolicited send after the limit.
+		const maxChunks = 5
+		if len(chunks) > maxChunks {
+			suffix := "\n（回复较长，已截断）"
+			chunks = chunks[:maxChunks]
+			tail := []rune(chunks[maxChunks-1])
+			chunks[maxChunks-1] = string(tail[:min(len(tail), limit-len([]rune(suffix)))]) + suffix
+		}
+		for _, chunk := range chunks {
+			if err := r.qqClient.Reply(ctx, target.qq, chunk); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
 	send := func(message onebot.Message) error {
 		callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
-		_, err := r.client.Send(callCtx, target, message)
+		_, err := r.client.Send(callCtx, target.Target, message)
 		return err
 	}
 	for index, chunk := range chunks {
