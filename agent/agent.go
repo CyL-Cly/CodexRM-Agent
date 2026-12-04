@@ -119,6 +119,7 @@ type approval struct {
 }
 type Agent struct {
 	cfg            Config
+	desktopCloseMu sync.Mutex
 	localEvent     sendEnvelope // In-process pipe transport, immutable after startup.
 	mentionedFiles mentionedFileIndex
 	creds          creds
@@ -875,7 +876,7 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 				return
 			}
 		}
-		a.respond(send, env, mustJSON(map[string]any{"name": a.cfg.Name, "cwd": a.cfg.Cwd, "mock": a.cfg.Mock, "version": release.VersionName, "os": runtime.GOOS, "workspaces": true, "threadSnapshots": true, "inlineVisualizations": a.supportsDirectFiles(), "conversationTools": true, "providerModels": true, "providerManagement": a.supportsProviderManagement(), "sameModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "", "threadModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "" && a.cfg.DataDir != "", "messageQueue": true, "images": a.localEvent == nil, "directFiles": a.localEvent == nil && a.allowsFileManagement(), "computerFiles": a.localEvent == nil && a.allowsFileManagement(), "mentionedFileDownloads": a.localEvent == nil && a.supportsDirectFiles(), "attachments": map[string]any{"maxSize": attachmentMaxSize, "chunkSize": attachmentChunkSize, "relayImages": true}, "phoneTransfer": a.localEvent == nil, "phoneTransferBatches": a.localEvent == nil && desktop.ReceivesFiles, "desktopShare": a.localEvent == nil && a.cfg.AllowFileManagement && desktop.ReceivesFiles, "remoteUpdate": a.cfg.CheckForUpdate != nil, "transport": map[bool]string{true: "websocket", false: "stdio"}[a.cfg.AppServerURL != ""]}), nil)
+		a.respond(send, env, mustJSON(map[string]any{"name": a.cfg.Name, "cwd": a.cfg.Cwd, "mock": a.cfg.Mock, "version": release.VersionName, "os": runtime.GOOS, "workspaces": true, "threadSnapshots": true, "inlineVisualizations": a.supportsDirectFiles(), "conversationTools": true, "providerModels": true, "providerManagement": a.supportsProviderManagement(), "sameModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "", "threadModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "" && a.cfg.DataDir != "", "messageQueue": true, "images": a.localEvent == nil, "directFiles": a.localEvent == nil && a.allowsFileManagement(), "computerFiles": a.localEvent == nil && a.allowsFileManagement(), "mentionedFileDownloads": a.localEvent == nil && a.supportsDirectFiles(), "attachments": map[string]any{"maxSize": attachmentMaxSize, "chunkSize": attachmentChunkSize, "relayImages": true}, "phoneTransfer": a.localEvent == nil, "phoneTransferBatches": a.localEvent == nil && desktop.ReceivesFiles, "desktopShare": a.localEvent == nil && a.cfg.AllowFileManagement && desktop.ReceivesFiles, "remoteUpdate": a.cfg.CheckForUpdate != nil, "closeCodexDesktop": env.ClientKind != protocol.ClientKindRobot && a.supportsCodexDesktopClose(), "transport": map[bool]string{true: "websocket", false: "stdio"}[a.cfg.AppServerURL != ""]}), nil)
 		a.mu.Lock()
 		pending := []approval{}
 		for _, p := range a.approvals {
@@ -909,6 +910,13 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 	}
 	if direct == nil && protocol.RequiresDirectFileTransfer(req.Method, env.Message) {
 		a.respond(send, env, nil, errors.New(protocol.FileTransferDirectRequired))
+		return
+	}
+	if req.Method == closeCodexDesktopMethod {
+		if len(req.ID) != 0 && string(req.ID) != "null" {
+			result, err := a.closeCodexDesktop(ctx, params)
+			a.respond(send, env, mustJSON(result), err)
+		}
 		return
 	}
 	if strings.HasPrefix(req.Method, protocol.PhoneTransferPrefix) {
