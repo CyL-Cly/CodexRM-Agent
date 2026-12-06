@@ -84,14 +84,14 @@ func (a *Agent) removeSecureDevice(client string) error {
 	if !securechannel.ValidClient(client) {
 		return errors.New("invalid client ID")
 	}
+	a.eventMu.Lock()
+	defer a.eventMu.Unlock()
 	err := os.Remove(a.secureStatePath(client))
 	if err == nil || errors.Is(err, os.ErrNotExist) {
-		a.eventMu.Lock()
 		if direct := a.direct[client]; direct != nil {
 			direct.cancel()
 			delete(a.direct, client)
 		}
-		a.eventMu.Unlock()
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

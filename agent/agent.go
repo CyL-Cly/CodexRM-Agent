@@ -377,13 +377,15 @@ func (a *Agent) ListDevices(ctx context.Context) ([]protocol.ClientInfo, error) 
 }
 
 func (a *Agent) RemoveDevice(ctx context.Context, clientID string) error {
-	if err := a.ensureEnrolled(ctx); err != nil {
-		return err
-	}
+	// Revoke the local key first, even if the RM cannot be reached. An RM
+	// deletion failure is still returned, but cannot restore LAN or P2P access.
 	if a.cfg.SecureRelay {
 		if err := a.removeSecureDevice(clientID); err != nil {
 			return err
 		}
+	}
+	if err := a.ensureEnrolled(ctx); err != nil {
+		return err
 	}
 	return a.requestMethod(ctx, "DELETE", "/api/v1/agent/clients/"+url.PathEscape(clientID), nil, nil)
 }
@@ -468,7 +470,10 @@ func (a *Agent) Run(ctx context.Context) error {
 			a.queueNotification(appCtx, app, raw)
 		})
 		if a.cfg.SecureRelay {
-			go a.runLAN(appCtx, app)
+			auth := &lanAuthorization{refresh: make(chan struct{}, 1)}
+			a.lanAuth.Store(auth)
+			go a.pollLANAuthorization(appCtx, auth)
+			go a.runLAN(appCtx, app, auth)
 		}
 		if e = a.startConfiguredOneBot(appCtx, app); e != nil {
 			// A local bot configuration must not take down browser access to Codex.
@@ -634,7 +639,7 @@ func (a *Agent) forward(raw json.RawMessage) {
 		a.publishEvent(protocol.Envelope{Type: protocol.TypeServerMessage, ClientID: extra, Message: raw})
 	}
 }
-func (a *Agent) session(ctx context.Context, app *appserver.Client) error {
+func (a *Agent) session(appCtx context.Context, app *appserver.Client) error {
 	u, _ := url.Parse(a.cfg.ServerURL + "/api/v1/agent/ws")
 	if u.Scheme == "https" {
 		u.Scheme = "wss"
@@ -642,7 +647,7 @@ func (a *Agent) session(ctx context.Context, app *appserver.Client) error {
 		u.Scheme = "ws"
 	}
 	credentials, _ := a.credentials()
-	conn, response, e := (&websocket.Dialer{HandshakeTimeout: 10 * time.Second}).DialContext(ctx, u.String(), http.Header{
+	conn, response, e := (&websocket.Dialer{HandshakeTimeout: 10 * time.Second}).DialContext(appCtx, u.String(), http.Header{
 		"Authorization":           []string{"Bearer " + credentials.Token},
 		protocol.AppVersionHeader: []string{release.VersionName},
 	})
@@ -687,7 +692,7 @@ func (a *Agent) session(ctx context.Context, app *appserver.Client) error {
 		}
 		a.mu.Unlock()
 	}()
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(appCtx)
 	defer cancel()
 	go func() { <-ctx.Done(); _ = conn.Close() }()
 	var secured *encryptedRelay
@@ -702,6 +707,7 @@ func (a *Agent) session(ctx context.Context, app *appserver.Client) error {
 	hello.ClientInitiated = true
 	hello.IPv6 = true
 	hello.NATDiagnostic = true
+	hello.Persistent = a.cfg.SecureRelay
 	if e = a.write(conn, protocol.Envelope{Type: protocol.TypeP2P, P2P: hello}); e != nil {
 		return e
 	}
@@ -729,13 +735,13 @@ func (a *Agent) session(ctx context.Context, app *appserver.Client) error {
 			} else if env.Type == protocol.TypeP2P && env.P2P != nil {
 				key := secured.directKey(env.ClientID)
 				if key != nil || env.P2P.Kind == protocol.P2PKindRouting || env.P2P.Kind == protocol.P2PKindLeave {
-					a.directSignalWithKey(ctx, app, conn, slots, env, key)
+					a.directSignalWithKey(ctx, appCtx, app, conn, slots, env, key)
 				}
 			}
 			continue
 		}
 		if env.Type == protocol.TypeP2P {
-			a.directSignal(ctx, app, conn, slots, env)
+			a.directSignalWithKey(ctx, appCtx, app, conn, slots, env, nil)
 			continue
 		}
 		if env.Type != protocol.TypeClientMessage {

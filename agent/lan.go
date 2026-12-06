@@ -33,9 +33,14 @@ func (a *lanAuthorization) permits(client string, now time.Time) bool {
 	return roster != nil && now.Before(roster.until) && roster.clients[client]
 }
 
-func (a *Agent) lanPairedKey(auth *lanAuthorization, client string) (securechannel.Key, bool) {
+func (a *Agent) pairedKeyMatches(client string, expected securechannel.Key) bool {
+	key, ok := a.pairedKey(client)
+	return ok && key == expected
+}
+
+func (a *Agent) pairedKey(client string) (securechannel.Key, bool) {
 	var key securechannel.Key
-	if !securechannel.ValidClient(client) || !auth.permits(client, time.Now()) {
+	if !securechannel.ValidClient(client) {
 		return key, false
 	}
 	data, err := os.ReadFile(a.secureStatePath(client))
@@ -44,6 +49,13 @@ func (a *Agent) lanPairedKey(auth *lanAuthorization, client string) (securechann
 	}
 	copy(key[:], data)
 	return key, true
+}
+
+func (a *Agent) lanPairedKey(auth *lanAuthorization, client string) (securechannel.Key, bool) {
+	if !auth.permits(client, time.Now()) {
+		return securechannel.Key{}, false
+	}
+	return a.pairedKey(client)
 }
 
 func (a *Agent) refreshLANAuthorization() {
@@ -55,7 +67,7 @@ func (a *Agent) refreshLANAuthorization() {
 	}
 }
 
-func (a *Agent) runLAN(ctx context.Context, app *appserver.Client) {
+func (a *Agent) runLAN(ctx context.Context, app *appserver.Client, auth *lanAuthorization) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	listener, err := p2p.ListenLAN(ctx)
@@ -64,11 +76,6 @@ func (a *Agent) runLAN(ctx context.Context, app *appserver.Client) {
 		return
 	}
 	defer listener.Close()
-	auth := &lanAuthorization{refresh: make(chan struct{}, 1)}
-	a.lanAuth.Store(auth)
-	defer a.lanAuth.CompareAndSwap(auth, nil)
-	defer auth.roster.Store(nil)
-	go a.pollLANAuthorization(ctx, auth)
 	slots := make(chan struct{}, 32)
 	_ = listener.Serve(ctx, func(client string) (securechannel.Key, bool) {
 		return a.lanPairedKey(auth, client)
@@ -78,11 +85,14 @@ func (a *Agent) runLAN(ctx context.Context, app *appserver.Client) {
 }
 
 func (a *Agent) pollLANAuthorization(ctx context.Context, auth *lanAuthorization) {
+	defer a.lanAuth.CompareAndSwap(auth, nil)
+	defer auth.roster.Store(nil)
 	ticker := time.NewTicker(lanAuthorizationRefresh)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
-		// No RM round trip on the incoming LAN connection itself. If the RM
-		// cannot be reached, an existing authorization expires, never renews.
+		// The cached roster gates new LAN handshakes. Failures cannot revoke
+		// an established direct link; only a confirmed removal (or the loss
+		// of the local pairing key) can do that.
 		query, cancel := context.WithTimeout(ctx, 5*time.Second)
 		requestedAt := time.Now()
 		clients, err := a.ListDevices(query)
@@ -95,7 +105,7 @@ func (a *Agent) pollLANAuthorization(ctx context.Context, auth *lanAuthorization
 			for _, row := range clients {
 				roster.clients[row.ClientID] = true
 			}
-			auth.roster.Store(roster)
+			a.updateDirectRoster(auth, requestedAt, roster)
 		} else {
 			var status *httpStatusError
 			if errors.As(err, &status) && (status.status == 401 || status.status == 403) {
@@ -111,17 +121,32 @@ func (a *Agent) pollLANAuthorization(ctx context.Context, auth *lanAuthorization
 	}
 }
 
+func (a *Agent) updateDirectRoster(auth *lanAuthorization, requestedAt time.Time, roster *lanRoster) {
+	a.eventMu.Lock()
+	defer a.eventMu.Unlock()
+	auth.roster.Store(roster)
+	for client, d := range a.direct {
+		// The snapshot cannot say anything about a session paired after the
+		// query began. The next successful snapshot will cover it.
+		if d.persistent && !d.created.After(requestedAt) && !roster.clients[client] {
+			d.cancel()
+			delete(a.direct, client)
+		}
+	}
+}
+
 func (a *Agent) serveLAN(ctx context.Context, app *appserver.Client, slots chan struct{}, auth *lanAuthorization, client string, link *p2p.Link) {
 	life, cancel := context.WithCancel(ctx)
 	defer cancel()
-	d := &directSession{id: uuid.NewString(), client: client, ctx: life, cancel: cancel, active: true,
-		lanAuth: auth, out: make(chan []byte, 8)}
 	a.eventMu.Lock()
 	// Recheck authorization after the handshake and before routing events.
-	if _, ok := a.lanPairedKey(auth, client); !ok || ctx.Err() != nil {
+	key, ok := a.lanPairedKey(auth, client)
+	if !ok || ctx.Err() != nil {
 		a.eventMu.Unlock()
 		return
 	}
+	d := &directSession{id: uuid.NewString(), client: client, ctx: life, cancel: cancel, active: true,
+		persistent: true, created: time.Now(), secureKey: &key, lanAuth: auth, out: make(chan []byte, 8)}
 	if old := a.direct[client]; old != nil {
 		old.cancel()
 	} else if len(a.direct) >= protocol.P2PMaxSessions {

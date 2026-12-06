@@ -32,6 +32,8 @@ type directSession struct {
 	offer           chan protocol.P2PSignal
 	ready, activate chan struct{}
 	secureKey       *securechannel.Key
+	persistent      bool
+	created         time.Time
 	out             chan []byte
 	files           directFiles
 	phoneFiles      directFiles
@@ -46,10 +48,7 @@ func (d *directSession) live(now time.Time) bool {
 	if !d.active || (d.ctx != nil && d.ctx.Err() != nil) {
 		return false
 	}
-	if d.lanAuth != nil {
-		return d.lanAuth.permits(d.client, now)
-	}
-	return now.Before(d.lease)
+	return d.persistent || now.Before(d.lease)
 }
 
 func (d *directSession) send(env protocol.Envelope) error {
@@ -161,11 +160,7 @@ func (a *Agent) publishEvent(env protocol.Envelope) {
 	}
 }
 
-func (a *Agent) directSignal(ctx context.Context, app *appserver.Client, conn *websocket.Conn, slots chan struct{}, env protocol.Envelope) {
-	a.directSignalWithKey(ctx, app, conn, slots, env, nil)
-}
-
-func (a *Agent) directSignalWithKey(ctx context.Context, app *appserver.Client, conn *websocket.Conn, slots chan struct{}, env protocol.Envelope, key *securechannel.Key) {
+func (a *Agent) directSignalWithKey(ctx, appCtx context.Context, app *appserver.Client, conn *websocket.Conn, slots chan struct{}, env protocol.Envelope, key *securechannel.Key) {
 	sig := env.P2P
 	if sig == nil || sig.Version != protocol.P2PVersion {
 		return
@@ -215,7 +210,8 @@ func (a *Agent) directSignalWithKey(ctx context.Context, app *appserver.Client, 
 	}
 	d := a.direct[env.ClientID]
 	if sig.Kind == protocol.P2PKindStart {
-		if d != nil && d.lanAuth != nil && d.live(time.Now()) {
+		if (d != nil && d.persistent && d.live(time.Now())) ||
+			(sig.Persistent && (key == nil || !a.pairedKeyMatches(env.ClientID, *key))) {
 			_ = a.write(conn, protocol.Envelope{Type: protocol.TypeP2P, ClientID: env.ClientID, P2P: protocol.P2P(protocol.P2PKindStop, sig.ID)})
 			return
 		}
@@ -227,13 +223,18 @@ func (a *Agent) directSignalWithKey(ctx context.Context, app *appserver.Client, 
 			_ = a.write(conn, protocol.Envelope{Type: protocol.TypeP2P, ClientID: env.ClientID, P2P: protocol.P2P(protocol.P2PKindStop, sig.ID)})
 			return
 		}
-		life, cancel := context.WithCancel(ctx)
-		d = &directSession{id: sig.ID, client: env.ClientID, secureKey: key, ctx: life, cancel: cancel, offer: make(chan protocol.P2PSignal, 1), ready: make(chan struct{}, 1), activate: make(chan struct{}, 1), out: make(chan []byte, 8)}
+		parent := ctx
+		if sig.Persistent {
+			parent = appCtx
+		}
+		life, cancel := context.WithCancel(parent)
+		d = &directSession{id: sig.ID, client: env.ClientID, secureKey: key, persistent: sig.Persistent, created: time.Now(),
+			ctx: life, cancel: cancel, offer: make(chan protocol.P2PSignal, 1), ready: make(chan struct{}, 1), activate: make(chan struct{}, 1), out: make(chan []byte, 8)}
 		if a.direct == nil {
 			a.direct = map[string]*directSession{}
 		}
 		a.direct[env.ClientID] = d
-		go a.runDirect(app, conn, slots, d, *sig)
+		go a.runDirect(ctx, app, conn, slots, d, *sig)
 		return
 	}
 	if d == nil || d.lanAuth != nil || d.id != sig.ID {
@@ -260,16 +261,19 @@ func (a *Agent) directSignalWithKey(ctx context.Context, app *appserver.Client, 
 		default:
 		}
 	case protocol.P2PKindLease:
-		if d.live(time.Now()) {
+		if !d.persistent && d.live(time.Now()) {
 			d.lease = time.Now().Add(protocol.P2PLease)
 		}
 	case protocol.P2PKindStop:
+		if d.persistent && d.active {
+			return
+		}
 		delete(a.direct, d.client)
 		d.cancel()
 	}
 }
 
-func (a *Agent) runDirect(app *appserver.Client, conn *websocket.Conn, slots chan struct{}, d *directSession, start protocol.P2PSignal) {
+func (a *Agent) runDirect(relayCtx context.Context, app *appserver.Client, conn *websocket.Conn, slots chan struct{}, d *directSession, start protocol.P2PSignal) {
 	signal := func(sig *protocol.P2PSignal) error {
 		return a.write(conn, protocol.Envelope{Type: protocol.TypeP2P, ClientID: d.client, P2P: sig})
 	}
@@ -280,6 +284,8 @@ func (a *Agent) runDirect(app *appserver.Client, conn *websocket.Conn, slots cha
 	}()
 	attempt, cancel := context.WithTimeout(d.ctx, protocol.P2PAttempt)
 	defer cancel()
+	stopRelayWatch := context.AfterFunc(relayCtx, cancel)
+	defer stopRelayWatch()
 	prepared, offer, err := p2p.Prepare(attempt, true, start)
 	if err != nil {
 		if errors.Is(err, p2p.ErrForceRelay) {
@@ -322,12 +328,16 @@ func (a *Agent) runDirect(app *appserver.Client, conn *websocket.Conn, slots cha
 	case <-d.activate:
 	}
 	a.eventMu.Lock()
-	if a.direct[d.client] != d || attempt.Err() != nil || signal(protocol.P2P(protocol.P2PKindActive, d.id)) != nil {
+	if a.direct[d.client] != d || attempt.Err() != nil || relayCtx.Err() != nil || signal(protocol.P2P(protocol.P2PKindActive, d.id)) != nil {
 		a.eventMu.Unlock()
 		return
 	}
-	d.active, d.lease = true, time.Now().Add(protocol.P2PLease)
+	d.active = true
+	if !d.persistent {
+		d.lease = time.Now().Add(protocol.P2PLease)
+	}
 	a.eventMu.Unlock()
+	stopRelayWatch()
 	cancel()
 	path := link.Path()
 	log.Printf("p2p direct active state=%s lan=%t ipv6=%t bound=%t channel=%s network=%s adapter=%s", prepared.State(), link.IsLAN(), link.IsIPv6(), link.UsesBoundSource(), path.Channel, path.Network, path.Adapter)
@@ -374,7 +384,8 @@ func (a *Agent) serveDirectLink(app *appserver.Client, slots chan struct{}, d *d
 					return
 				}
 			case <-tick.C:
-				if !a.directLive(d) {
+				// A separate local CLI instance can also revoke the pairing key.
+				if !a.directLive(d) || (d.persistent && (d.secureKey == nil || !a.pairedKeyMatches(d.client, *d.secureKey))) {
 					return
 				}
 			}
