@@ -50,6 +50,22 @@ func fatal(err any) {
 }
 
 func main() {
+	if len(os.Args) > 1 && isCLICommand(os.Args[1]) {
+		prepareConsole()
+		if err := runCLI(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) > 1 && (os.Args[1] == "--help" || os.Args[1] == "-h") {
+		prepareConsole()
+	}
+	flag.Usage = func() {
+		fmt.Fprint(flag.CommandLine.Output(), cliUsage, "\n")
+		fmt.Fprintln(flag.CommandLine.Output(), "Agent startup and compatibility flags:")
+		flag.PrintDefaults()
+	}
 	configPath := flag.String("config", defaultConfigPath(), "local connection settings JSON")
 	serverURL := flag.String("server", "", "CodexRM server URL (overrides saved settings)")
 	appServer := flag.String("appserver", "", "local Codex app-server websocket URL")
@@ -308,6 +324,7 @@ func main() {
 			fatal(err)
 		}
 	}
+	host.EnableControl = runtime.GOOS == "windows" || runtime.GOOS == "linux"
 	host.LANSettings = *lanSettings
 	host.LoopbackSettings = *loopbackSettings
 	host.LinuxUpdateExecutable = updater.LinuxExecutable()

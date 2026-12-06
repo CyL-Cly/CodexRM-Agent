@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/CyL-Cly/CodexRM-Agent/agent"
+	"github.com/CyL-Cly/CodexRM-Agent/internal/agentcontrol"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/clientconfig"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/desktop"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/installation"
@@ -23,6 +24,7 @@ import (
 
 type Host struct {
 	OpenOnStart            bool
+	EnableControl          bool
 	LANSettings            bool
 	LoopbackSettings       bool
 	LinuxUpdateExecutable  string // Set by the standalone agent before Run.
@@ -147,6 +149,14 @@ func (h *Host) Run(ctx context.Context) error {
 		log.Printf("设置服务仅监听 %s，密码保存在 %s。远程访问可使用 ssh -L %s:%s <主机>", local.Host, h.settingsAccessPath(), local.Port(), local.Host)
 	} else if h.OpenOnStart {
 		h.OpenSettings()
+	}
+	if h.EnableControl {
+		closeControl, err := agentcontrol.Serve(runCtx, h.path, h.controlHandler())
+		if err != nil {
+			log.Printf("无法启动 Agent CLI 控制接口: %v", err)
+		} else {
+			defer closeControl()
+		}
 	}
 	// A configured server may be offline, and a new installation may have no
 	// Codex yet. Both must leave the tray and settings usable after an update.

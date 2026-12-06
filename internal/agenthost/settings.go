@@ -11,14 +11,17 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/CyL-Cly/CodexRM-Agent/agent"
+	"github.com/CyL-Cly/CodexRM-Agent/internal/agentcontrol"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/clientconfig"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/installation"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/release"
@@ -29,9 +32,11 @@ import (
 var assets embed.FS
 
 type settingsPage struct {
-	mu     sync.Mutex
-	server *http.Server
-	url    string
+	mu        sync.Mutex
+	server    *http.Server
+	url       string
+	localHost string
+	auth      atomic.Pointer[settingsAuth]
 }
 
 func (h *Host) settingsAccessPath() string {
@@ -55,6 +60,13 @@ func (h *Host) SettingsURL() (string, error) {
 	var token string
 	var err error
 	passwordSettings := h.LANSettings || h.LoopbackSettings || runtime.GOOS == "linux"
+	saved, readErr := readSettingsAccess(h.settingsAccessPath())
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return "", readErr
+	}
+	if !passwordSettings && readErr == nil && saved.CustomPassword {
+		passwordSettings = true
+	}
 	if passwordSettings {
 		bindHost := "127.0.0.1"
 		if h.LANSettings {
@@ -70,6 +82,9 @@ func (h *Host) SettingsURL() (string, error) {
 	}
 	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 	localHost := net.JoinHostPort("127.0.0.1", port)
+	h.page.localHost = localHost
+	auth := newSettingsAuth(token, passwordSettings, saved.CustomPassword, runtime.GOOS == "linux")
+	h.page.auth.Store(&auth)
 	h.page.url = "http://" + localHost + "/"
 	if !passwordSettings {
 		h.page.url += "#" + token
@@ -119,8 +134,7 @@ func (h *Host) SettingsURL() (string, error) {
 	})
 	root, _ := fs.Sub(assets, "web")
 	mux.Handle("/", http.FileServer(http.FS(root)))
-	sessionLogin := passwordSettings && runtime.GOOS == "linux"
-	h.page.server = &http.Server{Handler: guardSettings(settingsHandler, localHost, token, passwordSettings, sessionLogin), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+	h.page.server = &http.Server{Handler: guardSettingsDynamic(settingsHandler, localHost, h.page.auth.Load), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 	go h.page.server.Serve(listener)
 	return h.page.url, nil
 }
@@ -155,14 +169,34 @@ func matchesSettingsInterface(r *http.Request) bool {
 	return err == nil && ip.WithZone("").Unmap() == local.AddrPort().Addr().WithZone("").Unmap()
 }
 
+type settingsAuth struct {
+	secret, sessionSecret          string
+	passwordSettings, sessionLogin bool
+}
+
+func newSettingsAuth(secret string, passwordSettings, customPassword, sessionLogin bool) settingsAuth {
+	auth := settingsAuth{secret: secret, sessionSecret: secret, passwordSettings: passwordSettings, sessionLogin: passwordSettings && sessionLogin}
+	if customPassword {
+		// Do not derive session signatures from a user-selected password.
+		auth.sessionSecret = settingsSecret()
+	}
+	return auth
+}
+
 func guardSettings(next http.Handler, localHost, secret string, passwordSettings, sessionLogin bool) http.Handler {
+	auth := newSettingsAuth(secret, passwordSettings, false, sessionLogin)
+	return guardSettingsDynamic(next, localHost, func() *settingsAuth { return &auth })
+}
+
+func guardSettingsDynamic(next http.Handler, localHost string, loadAuth func() *settingsAuth) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+		auth := loadAuth()
 		validHost := r.Host == localHost
-		if passwordSettings {
+		if auth.passwordSettings {
 			validHost = matchesSettingsInterface(r)
 		}
 		origin := r.Header.Get("Origin")
@@ -173,11 +207,11 @@ func guardSettings(next http.Handler, localHost, secret string, passwordSettings
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			passwordOK := bearer && subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1
-			login := sessionLogin && r.Method == http.MethodPost && r.URL.Path == "/api/settings/login"
-			if !passwordOK && (!bearer || !sessionLogin || login || !validSettingsSession(secret, token, time.Now())) {
-				if passwordSettings {
-					respond(w, http.StatusUnauthorized, map[string]any{"error": "请输入正确的设置密码", "passwordRequired": true, "sessionLogin": sessionLogin})
+			passwordOK := bearer && subtle.ConstantTimeCompare([]byte(token), []byte(auth.secret)) == 1
+			login := auth.sessionLogin && r.Method == http.MethodPost && r.URL.Path == "/api/settings/login"
+			if !passwordOK && (!bearer || !auth.sessionLogin || login || !validSettingsSession(auth.sessionSecret, token, time.Now())) {
+				if auth.passwordSettings {
+					respond(w, http.StatusUnauthorized, map[string]any{"error": "请输入正确的设置密码", "passwordRequired": true, "sessionLogin": auth.sessionLogin})
 				} else {
 					http.Error(w, "请从托盘重新打开设置页面", http.StatusUnauthorized)
 				}
@@ -185,7 +219,7 @@ func guardSettings(next http.Handler, localHost, secret string, passwordSettings
 			}
 			if login {
 				expiresAt := time.Now().Add(settingsSessionLifetime)
-				respond(w, http.StatusOK, map[string]string{"sessionToken": signSettingsSession(secret, expiresAt.Unix())})
+				respond(w, http.StatusOK, map[string]string{"sessionToken": signSettingsSession(auth.sessionSecret, expiresAt.Unix())})
 				return
 			}
 		}
@@ -292,9 +326,8 @@ func (h *Host) settings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Server              string  `json:"server"`
-		EnrollmentKey       *string `json:"enrollmentKey"`
-		AllowFileManagement *bool   `json:"allowFileManagement"`
+		agentcontrol.Endpoint
+		AllowFileManagement *bool `json:"allowFileManagement"`
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
 	decoder := json.NewDecoder(r.Body)
@@ -303,6 +336,14 @@ func (h *Host) settings(w http.ResponseWriter, r *http.Request) {
 		failure(w, err)
 		return
 	}
+	if err := h.setEndpoint(input.Endpoint, input.AllowFileManagement); err != nil {
+		failure(w, err)
+		return
+	}
+	respond(w, 200, h.snapshot())
+}
+
+func (h *Host) setEndpoint(input agentcontrol.Endpoint, allowFileManagement *bool) error {
 	h.opMu.Lock()
 	defer h.opMu.Unlock()
 	h.mu.Lock()
@@ -310,31 +351,27 @@ func (h *Host) settings(w http.ResponseWriter, r *http.Request) {
 	stopping := h.ctx == nil || h.ctx.Err() != nil
 	h.mu.Unlock()
 	if stopping {
-		http.Error(w, "Agent 正在退出", http.StatusServiceUnavailable)
-		return
+		return errors.New("Agent 正在退出")
 	}
 	server, err := clientconfig.ServerURL(input.Server)
 	if err != nil {
-		failure(w, err)
-		return
+		return err
 	}
-	if server != cfg.Server {
+	if server != cfg.Server || server == clientconfig.DefaultRelayServer {
 		cfg.EnrollmentKey = ""
 	}
 	cfg.Server = server
-	if input.EnrollmentKey != nil {
+	if input.EnrollmentKey != nil && server != clientconfig.DefaultRelayServer {
 		cfg.EnrollmentKey = *input.EnrollmentKey
 	}
-	if input.AllowFileManagement != nil {
-		cfg.AllowFileManagement = *input.AllowFileManagement
+	if allowFileManagement != nil {
+		cfg.AllowFileManagement = *allowFileManagement
 	}
 	if err := cfg.Normalize(); err != nil {
-		failure(w, err)
-		return
+		return err
 	}
 	if err := clientconfig.Save(h.path, cfg); err != nil {
-		failure(w, err)
-		return
+		return err
 	}
 	h.mu.Lock()
 	h.config = cfg
@@ -350,7 +387,31 @@ func (h *Host) settings(w http.ResponseWriter, r *http.Request) {
 	case h.changed <- struct{}{}:
 	default:
 	}
-	respond(w, 200, h.snapshot())
+	return nil
+}
+
+func (h *Host) setSettingsPassword(password string) (string, error) {
+	if !validCustomPassword(password) {
+		return "", errors.New("设置密码须为 16–128 个不含空格的可打印 ASCII 字符")
+	}
+	if _, err := h.SettingsURL(); err != nil {
+		return "", err
+	}
+	h.page.mu.Lock()
+	defer h.page.mu.Unlock()
+	if h.page.server == nil {
+		return "", errors.New("Agent 正在退出")
+	}
+	_, portString, _ := net.SplitHostPort(h.page.localHost)
+	port, _ := strconv.Atoi(portString)
+	access := settingsAccess{Port: port, Password: password, CustomPassword: true}
+	if err := writeSettingsAccess(h.settingsAccessPath(), access, true); err != nil {
+		return "", err
+	}
+	auth := newSettingsAuth(password, true, true, runtime.GOOS == "linux")
+	h.page.url = "http://" + h.page.localHost + "/"
+	h.page.auth.Store(&auth)
+	return h.page.url, nil
 }
 
 func (h *Host) update(w http.ResponseWriter, r *http.Request) {
@@ -373,30 +434,37 @@ func (h *Host) pair(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
-	h.opMu.Lock()
-	defer h.opMu.Unlock()
-	a, ctx, cancel, err := h.current(r.Context())
+	invitation, webLink, err := h.createPairing(r.Context())
 	if err != nil {
 		failure(w, err)
 		return
 	}
-	defer cancel()
-	pair, err := a.Pair(ctx)
+	png, err := qrcode.Encode(invitation.Link, qrcode.Medium, 224)
 	if err != nil {
 		failure(w, err)
 		return
+	}
+	respond(w, 200, map[string]any{"code": invitation.Code, "url": webLink, "expiresAt": invitation.ExpiresAt, "qr": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)})
+}
+
+func (h *Host) createPairing(requestCtx context.Context) (agentcontrol.Pairing, string, error) {
+	h.opMu.Lock()
+	defer h.opMu.Unlock()
+	a, ctx, cancel, err := h.current(requestCtx)
+	if err != nil {
+		return agentcontrol.Pairing{}, "", err
+	}
+	defer cancel()
+	pair, err := a.Pair(ctx)
+	if err != nil {
+		return agentcontrol.Pairing{}, "", err
 	}
 	code := pair.ManualPairingCode
 	if code == "" {
 		code = pair.PairingCode
 	}
-	qrLink, webLink := a.PairingLink(code)
-	png, err := qrcode.Encode(qrLink, qrcode.Medium, 224)
-	if err != nil {
-		failure(w, err)
-		return
-	}
-	respond(w, 200, map[string]any{"code": code, "url": webLink, "expiresAt": pair.ExpiresAt, "qr": "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)})
+	link, webLink := a.PairingLink(code)
+	return agentcontrol.Pairing{Code: code, Link: link, ExpiresAt: pair.ExpiresAt}, webLink, nil
 }
 
 func (h *Host) devices(w http.ResponseWriter, r *http.Request) {

@@ -21,8 +21,21 @@ const settingsAccessFile = "settings-access.json"
 const settingsSessionLifetime = 48 * time.Hour
 
 type settingsAccess struct {
-	Port     int    `json:"port"`
-	Password string `json:"password"`
+	Port           int    `json:"port"`
+	Password       string `json:"password"`
+	CustomPassword bool   `json:"customPassword,omitempty"`
+}
+
+func validCustomPassword(password string) bool {
+	if len(password) < 16 || len(password) > 128 {
+		return false
+	}
+	for _, c := range password {
+		if c < '!' || c > '~' {
+			return false
+		}
+	}
+	return true
 }
 
 func settingsSecret() string {
@@ -64,13 +77,17 @@ func readSettingsAccess(path string) (settingsAccess, error) {
 		return access, fmt.Errorf("invalid settings access JSON: %s", path)
 	}
 	secret, err := base64.RawURLEncoding.Strict().DecodeString(access.Password)
-	if access.Port < 1 || access.Port > 65535 || err != nil || len(secret) != 32 {
+	validPassword := err == nil && len(secret) == 32
+	if access.CustomPassword {
+		validPassword = validCustomPassword(access.Password)
+	}
+	if access.Port < 1 || access.Port > 65535 || !validPassword {
 		return access, fmt.Errorf("invalid port or password in %s", path)
 	}
 	return access, nil
 }
 
-func createSettingsAccess(path string, access settingsAccess) error {
+func writeSettingsAccess(path string, access settingsAccess, replace bool) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
 	}
@@ -79,6 +96,10 @@ func createSettingsAccess(path string, access settingsAccess) error {
 		return err
 	}
 	defer os.Remove(file.Name())
+	if err := restrictSettingsFile(file.Name()); err != nil {
+		file.Close()
+		return err
+	}
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "  ")
 	err = encoder.Encode(access)
@@ -92,6 +113,9 @@ func createSettingsAccess(path string, access settingsAccess) error {
 	if closeErr != nil {
 		return closeErr
 	}
+	if replace {
+		return os.Rename(file.Name(), path)
+	}
 	// Publish completely written credentials without replacing an existing file.
 	return os.Link(file.Name(), path)
 }
@@ -104,7 +128,7 @@ func listenPasswordSettings(path, bindHost string) (net.Listener, string, error)
 			return nil, "", listenErr
 		}
 		access = settingsAccess{Port: listener.Addr().(*net.TCPAddr).Port, Password: settingsSecret()}
-		if err := createSettingsAccess(path, access); err == nil {
+		if err := writeSettingsAccess(path, access, false); err == nil {
 			return listener, access.Password, nil
 		} else if !errors.Is(err, os.ErrExist) {
 			listener.Close()
