@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 	"unsafe"
 
@@ -15,55 +14,27 @@ import (
 
 const codexPackageFamily = "OpenAI.Codex_2p2nqsd0c76g0"
 
-var (
-	getCodexPackageFamily = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetPackageFamilyName")
-	codexWindow           = windows.NewLazySystemDLL("user32.dll").NewProc("GetWindow")
-	codexPostMessage      = windows.NewLazySystemDLL("user32.dll").NewProc("PostMessageW")
-
-	// EnumWindows calls back synchronously. Reuse a single callback; Windows Go
-	// callbacks created per call cannot be freed.
-	codexEnumeration  sync.Mutex
-	codexWindows      []windows.HWND
-	codexEnumCallback = windows.NewCallback(func(hwnd windows.HWND, _ uintptr) uintptr {
-		if windows.IsWindowVisible(hwnd) {
-			owner, _, _ := codexWindow.Call(uintptr(hwnd), 4) // GW_OWNER
-			var class [32]uint16
-			n, _ := windows.GetClassName(hwnd, &class[0], int32(len(class)))
-			if owner == 0 && n > 0 && windows.UTF16ToString(class[:n]) == "Chrome_WidgetWin_1" {
-				codexWindows = append(codexWindows, hwnd)
-			}
-		}
-		return 1
-	})
-)
+var getCodexPackageFamily = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetPackageFamilyName")
 
 func CanCloseCodex() bool {
+	_, ok := codexDesktopSession()
+	return ok
+}
+
+func codexDesktopSession() (uint32, bool) {
 	var session uint32
-	return windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session) == nil && session != 0
+	err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &session)
+	return session, err == nil && session != 0
 }
 
-func codexDesktopWindows() ([]windows.HWND, error) {
-	codexEnumeration.Lock()
-	defer codexEnumeration.Unlock()
-	err := windows.EnumWindows(codexEnumCallback, nil)
-	result := codexWindows
-	codexWindows = nil
-	return result, err
-}
-
-func codexWindowPID(hwnd windows.HWND) uint32 {
-	var pid uint32
-	if _, err := windows.GetWindowThreadProcessId(hwnd, &pid); err != nil {
-		return 0
-	}
-	return pid
+func desktopExecutable(name string) bool {
+	return strings.EqualFold(name, "Codex.exe") || strings.EqualFold(name, "ChatGPT.exe")
 }
 
 // Match either the official Store identity or an unpackaged Codex installation,
 // never a standalone CLI (including resources\codex.exe) or the ChatGPT app.
 func matchesCodexDesktopImage(image, cli, family string, unpackaged bool) bool {
-	name := filepath.Base(image)
-	if !strings.EqualFold(name, "Codex.exe") && !strings.EqualFold(name, "ChatGPT.exe") {
+	if !desktopExecutable(filepath.Base(image)) {
 		return false
 	}
 	dir := filepath.Dir(image)
@@ -86,27 +57,9 @@ func matchesCodexDesktopImage(image, cli, family string, unpackaged bool) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
-func isCodexDesktopProcess(process windows.Handle, user *windows.SID, cli string) bool {
-	var path [windows.MAX_LONG_PATH]uint16
-	size := uint32(len(path))
-	if windows.QueryFullProcessImageName(process, 0, &path[0], &size) != nil {
-		return false
-	}
-	image := windows.UTF16ToString(path[:size])
-	if name := filepath.Base(image); !strings.EqualFold(name, "Codex.exe") && !strings.EqualFold(name, "ChatGPT.exe") {
-		return false
-	}
-	var token windows.Token
-	if windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token) != nil {
-		return false
-	}
-	defer token.Close()
-	owner, err := token.GetTokenUser()
-	if err != nil || !user.Equals(owner.User.Sid) {
-		return false
-	}
+func isCodexDesktopProcess(process windows.Handle, image, cli string) bool {
 	var family [128]uint16
-	size = uint32(len(family))
+	size := uint32(len(family))
 	code, _, _ := getCodexPackageFamily.Call(uintptr(process), uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&family[0])))
 	if code != 0 && code != uintptr(windows.APPMODEL_ERROR_NO_PACKAGE) {
 		return false
@@ -115,82 +68,158 @@ func isCodexDesktopProcess(process windows.Handle, user *windows.SID, cli string
 }
 
 type codexDesktopTarget struct {
-	pid     uint32
 	process windows.Handle
-	window  windows.HWND
+	image   string
+	parent  uint32
+	created int64
 }
 
-// CloseCodex only asks verified windows in the agent's desktop to close. A
-// positive result requires the GUI processes to have actually exited.
+func desktopProcessTarget(entry windows.ProcessEntry32, session uint32, user *windows.SID, snapshotStart int64) (target codexDesktopTarget, ok bool) {
+	pid := entry.ProcessID
+	if !desktopExecutable(windows.UTF16ToString(entry.ExeFile[:])) || pid == windows.GetCurrentProcessId() {
+		return target, false
+	}
+	var targetSession uint32
+	if windows.ProcessIdToSessionId(pid, &targetSession) != nil || targetSession != session {
+		return target, false
+	}
+	const query = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.SYNCHRONIZE
+	process, err := windows.OpenProcess(query|windows.PROCESS_TERMINATE, false, pid)
+	if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		// Still identify a process that cannot be terminated (e.g. an elevated
+		// desktop), so it produces a failure rather than "nothing running".
+		process, err = windows.OpenProcess(query, false, pid)
+	}
+	if err != nil {
+		return target, false
+	}
+	defer func() {
+		if !ok {
+			windows.CloseHandle(process)
+		}
+	}()
+	var creation, exit, kernel, userTime windows.Filetime
+	if windows.GetProcessTimes(process, &creation, &exit, &kernel, &userTime) != nil || creation.Nanoseconds() > snapshotStart {
+		return target, false // Don't use snapshot ancestry for a recycled PID.
+	}
+	var token windows.Token
+	if windows.OpenProcessToken(process, windows.TOKEN_QUERY, &token) != nil {
+		return target, false
+	}
+	defer token.Close()
+	owner, err := token.GetTokenUser()
+	if err != nil || !user.Equals(owner.User.Sid) {
+		return target, false
+	}
+	var image [windows.MAX_LONG_PATH]uint16
+	size := uint32(len(image))
+	if windows.QueryFullProcessImageName(process, 0, &image[0], &size) != nil {
+		return target, false
+	}
+	return codexDesktopTarget{process, windows.UTF16ToString(image[:size]), entry.ParentProcessID, creation.Nanoseconds()}, true
+}
+
+func isDesktopOwnedCodexCLI(target codexDesktopTarget, desktop map[uint32]codexDesktopTarget) bool {
+	// The desktop app-server can hold the session's writer lock. Only target
+	// the bundled CLI when it was started by a verified desktop process, not
+	// when it was started separately (including by the Agent using this path).
+	parent, ok := desktop[target.parent]
+	return ok && parent.created <= target.created && strings.EqualFold(target.image,
+		filepath.Join(filepath.Dir(parent.image), "resources", "codex.exe"))
+}
+
+// CloseCodex force-terminates verified desktop processes in the Agent's session
+// even if the app is hidden in the tray. Never terminate an arbitrary process
+// tree: the desktop can also launch shells and other unrelated programs.
 func CloseCodex(ctx context.Context, cli string) (bool, error) {
+	session, ok := codexDesktopSession()
+	if !ok {
+		return false, errors.New("无法验证当前 Windows 会话")
+	}
 	user, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return false, errors.New("无法验证当前 Windows 用户")
 	}
-	hwnds, err := codexDesktopWindows()
+	var snapshotStart windows.Filetime
+	windows.GetSystemTimePreciseAsFileTime(&snapshotStart)
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return false, errors.New("无法读取当前 Windows 桌面窗口")
+		return false, errors.New("无法读取当前 Windows 进程")
 	}
-	var targets []codexDesktopTarget
+	defer windows.CloseHandle(snapshot)
+	var candidates []codexDesktopTarget
 	defer func() {
-		for _, target := range targets {
-			windows.CloseHandle(target.process)
+		for _, candidate := range candidates {
+			windows.CloseHandle(candidate.process)
 		}
 	}()
-	for _, hwnd := range hwnds {
-		pid := codexWindowPID(hwnd)
-		if pid == 0 || pid == windows.GetCurrentProcessId() {
-			continue
+	desktop := make(map[uint32]codexDesktopTarget)
+	var targets []codexDesktopTarget
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if err := ctx.Err(); err != nil {
+			return false, err
 		}
-		process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
-		if err != nil {
-			continue
+		if candidate, ok := desktopProcessTarget(entry, session, user.User.Sid, snapshotStart.Nanoseconds()); ok {
+			candidates = append(candidates, candidate)
+			if isCodexDesktopProcess(candidate.process, candidate.image, cli) {
+				desktop[entry.ProcessID] = candidate
+				targets = append(targets, candidate)
+			}
 		}
-		if !isCodexDesktopProcess(process, user.User.Sid, cli) {
-			windows.CloseHandle(process)
-			continue
-		}
-		targets = append(targets, codexDesktopTarget{pid: pid, process: process, window: hwnd})
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return false, errors.New("无法完整读取当前 Windows 进程")
 	}
 	if len(targets) == 0 {
 		return false, nil
 	}
-	return requestCodexDesktopExit(ctx, targets, 8*time.Second)
+	for _, candidate := range candidates {
+		if isDesktopOwnedCodexCLI(candidate, desktop) {
+			targets = append(targets, candidate)
+		}
+	}
+	return terminateCodexDesktop(ctx, targets, 8*time.Second)
 }
 
-func requestCodexDesktopExit(ctx context.Context, targets []codexDesktopTarget, timeout time.Duration) (bool, error) {
+func terminateCodexDesktop(ctx context.Context, targets []codexDesktopTarget, timeout time.Duration) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	failed := false
+	var pending []windows.Handle
 	for _, target := range targets {
-		status, _ := windows.WaitForSingleObject(target.process, 0)
-		if status == uint32(windows.WAIT_TIMEOUT) && codexWindowPID(target.window) == target.pid {
-			// WM_CLOSE is handled by the application just like the window's X.
-			// Never kill processes (including Electron children or Codex CLI).
-			codexPostMessage.Call(uintptr(target.window), 0x0010, 0, 0)
+		if err := windows.TerminateProcess(target.process, 1); err != nil {
+			status, waitErr := windows.WaitForSingleObject(target.process, 0)
+			failed = failed || waitErr != nil || status != windows.WAIT_OBJECT_0
+			continue
 		}
+		pending = append(pending, target.process)
 	}
 	deadline := time.NewTimer(timeout)
 	defer deadline.Stop()
-	poll := time.NewTicker(100 * time.Millisecond)
+	poll := time.NewTicker(50 * time.Millisecond)
 	defer poll.Stop()
 	for {
 		complete := true
-		for _, target := range targets {
-			status, err := windows.WaitForSingleObject(target.process, 0)
+		for _, process := range pending {
+			status, err := windows.WaitForSingleObject(process, 0)
 			if err != nil {
 				return false, errors.New("无法确认桌面 Codex 是否已退出，请在电脑上检查")
 			}
 			complete = complete && status == windows.WAIT_OBJECT_0
 		}
 		if complete {
+			if failed {
+				return false, errors.New("无法强制结束部分桌面 Codex 进程，请在电脑上检查权限或手动退出")
+			}
 			return true, nil
 		}
 		select {
 		case <-ctx.Done():
 			return false, ctx.Err()
 		case <-deadline.C:
-			return false, errors.New("桌面 Codex 尚未退出，请在电脑上检查提示或手动退出")
+			return false, errors.New("等待桌面 Codex 进程退出超时，请在电脑上检查")
 		case <-poll.C:
 		}
 	}

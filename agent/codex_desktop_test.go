@@ -46,9 +46,9 @@ func TestCodexDesktopCloseRPC(t *testing.T) {
 				test.agent.handle(t.Context(), nil, call, protocol.Envelope{ClientID: "client", ClientKind: test.kind,
 					Message: json.RawMessage(`{"id":8,"method":"codexrm/info"}`)}, nil)
 				var info struct {
-					Result struct{ CloseCodexDesktop bool }
+					Result struct{ CloseCodexDesktop, ForceCloseCodexDesktop bool }
 				}
-				if json.Unmarshal(reply, &info) != nil || info.Result.CloseCodexDesktop {
+				if json.Unmarshal(reply, &info) != nil || info.Result.CloseCodexDesktop || info.Result.ForceCloseCodexDesktop {
 					t.Fatalf("unexpected desktop close capability: %s", reply)
 				}
 			}

@@ -3,16 +3,12 @@ package desktop
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
-	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"syscall"
 	"testing"
 	"time"
-	"unicode/utf16"
 
 	"golang.org/x/sys/windows"
 )
@@ -46,31 +42,36 @@ func TestMatchesCodexDesktopImage(t *testing.T) {
 	}
 }
 
-func TestRequestCodexDesktopExitUsesGracefulWindowClose(t *testing.T) {
-	if !CanCloseCodex() {
-		t.Skip("no interactive Windows session")
+func TestIsDesktopOwnedCodexCLI(t *testing.T) {
+	desktop := map[uint32]codexDesktopTarget{10: {image: `D:\Codex\app\ChatGPT.exe`, created: 100}}
+	for _, test := range []struct {
+		name  string
+		image string
+		pid   uint32
+		born  int64
+		want  bool
+	}{
+		{"desktop app-server", `d:\codex\app\resources\Codex.exe`, 10, 110, true},
+		{"Agent's app-server using the bundled exe", `D:\Codex\app\resources\codex.exe`, 20, 110, false},
+		{"reused parent PID", `D:\Codex\app\resources\codex.exe`, 10, 90, false},
+		{"separately installed CLI", `D:\bin\codex.exe`, 10, 110, false},
+		{"CLI from a different desktop install", `E:\Codex\app\resources\codex.exe`, 10, 110, false},
+		{"shell launched by the desktop", `C:\Windows\System32\cmd.exe`, 10, 110, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			target := codexDesktopTarget{image: test.image, parent: test.pid, created: test.born}
+			if got := isDesktopOwnedCodexCLI(target, desktop); got != test.want {
+				t.Fatalf("is desktop-owned CLI = %t, want %t", got, test.want)
+			}
+		})
 	}
-	// The fixture is an offscreen WinForms window. It has no relationship to a
-	// real Codex install; we only exercise the native close/wait path on its HWND.
-	const fixture = `
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName System.Windows.Forms
-if (-not [System.Windows.Forms.SystemInformation]::UserInteractive) { exit 0 }
-$f = New-Object System.Windows.Forms.Form
-$f.ShowInTaskbar = $false
-$f.Opacity = 0
-$f.add_Shown({ [Console]::WriteLine($f.Handle.ToInt64()) })
-$f.add_FormClosed({ [Console]::WriteLine('closed gracefully') })
-[System.Windows.Forms.Application]::Run($f)
-`
+}
+
+func TestTerminateCodexDesktopForcesProcessExitWithoutWindow(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	var bytes []byte
-	for _, ch := range utf16.Encode([]rune(fixture)) {
-		bytes = binary.LittleEndian.AppendUint16(bytes, ch)
-	}
 	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	cmd := exec.CommandContext(ctx, powershell, "-NoProfile", "-NonInteractive", "-STA", "-EncodedCommand", base64.StdEncoding.EncodeToString(bytes))
+	cmd := exec.CommandContext(ctx, powershell, "-NoProfile", "-NonInteractive", "-Command", `[Console]::WriteLine('ready'); Start-Sleep -Seconds 60`)
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 	output, err := cmd.StdoutPipe()
 	if err != nil {
@@ -81,33 +82,24 @@ $f.add_FormClosed({ [Console]::WriteLine('closed gracefully') })
 	}
 	defer func() { cancel(); _ = cmd.Wait() }()
 	lines := bufio.NewScanner(output)
-	if !lines.Scan() {
-		if ctx.Err() != nil {
-			t.Fatal(ctx.Err())
-		}
-		if err := cmd.Wait(); err != nil {
-			t.Fatal(err)
-		}
-		t.Skip("no interactive desktop for WinForms fixture")
-	}
-	hwnd, err := strconv.ParseUint(lines.Text(), 10, 64)
-	if err != nil {
-		t.Fatal(err)
+	if !lines.Scan() || lines.Text() != "ready" {
+		t.Fatalf("fixture didn't start: %v", lines.Err())
 	}
 	pid := uint32(cmd.Process.Pid)
-	if codexWindowPID(windows.HWND(hwnd)) != pid {
-		t.Fatal("fixture HWND belongs to another process")
-	}
-	process, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+	process, err := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer windows.CloseHandle(process)
-	closed, err := requestCodexDesktopExit(ctx, []codexDesktopTarget{{pid, process, windows.HWND(hwnd)}}, 5*time.Second)
+	closed, err := terminateCodexDesktop(ctx, []codexDesktopTarget{{process: process}}, 5*time.Second)
 	if err != nil || !closed {
 		t.Fatalf("close result = %t, %v", closed, err)
 	}
-	if !lines.Scan() || lines.Text() != "closed gracefully" {
-		t.Fatal("fixture did not process the normal window-close event")
+	status, err := windows.WaitForSingleObject(process, 0)
+	if err != nil || status != windows.WAIT_OBJECT_0 {
+		t.Fatalf("process still running: status = %d, error = %v", status, err)
+	}
+	if err := cmd.Wait(); err == nil || cmd.ProcessState.ExitCode() != 1 {
+		t.Fatalf("expected forced exit code 1, state = %v, error = %v", cmd.ProcessState, err)
 	}
 }
