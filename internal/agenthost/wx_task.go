@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -194,6 +195,37 @@ func setWXStep(task *wxTask, id, status, errText string) {
 			return
 		}
 	}
+}
+
+func (h *Host) updateWXTask(task *wxTask, mutate func(*wxTask)) error {
+	wxRuntime.mu.Lock()
+	defer wxRuntime.mu.Unlock()
+	latest, err := readJSONFile[wxTask](h.wxTaskPath())
+	if err != nil {
+		return err
+	}
+	if latest == nil || latest.ID != task.ID {
+		return errors.New("WeChat task record is missing or was replaced")
+	}
+	mutate(latest)
+	if err := h.saveWXTask(latest); err != nil {
+		return fmt.Errorf("save WeChat task progress: %w", err)
+	}
+	*task = *latest
+	return nil
+}
+
+func (h *Host) updateWXStep(task *wxTask, id, status, message string) error {
+	return h.updateWXTask(task, func(current *wxTask) {
+		setWXStep(current, id, status, message)
+	})
+}
+
+func (h *Host) failWXStep(task *wxTask, id string, err error) error {
+	if persistErr := h.updateWXStep(task, id, "failed", err.Error()); persistErr != nil {
+		return errors.Join(err, persistErr)
+	}
+	return err
 }
 
 func (h *Host) beginWXTask(kind string, steps []wxTaskStep, dir string, configure ...func(*wxTask)) (*wxTask, error) {

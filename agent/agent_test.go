@@ -114,6 +114,30 @@ func TestDirectLatencyProbeDoesNotReplayApprovals(t *testing.T) {
 	}
 }
 
+func TestPhoneListRPCReplyEnvelope(t *testing.T) {
+	a := &Agent{cfg: Config{DataDir: t.TempDir()}}
+	for _, tc := range []struct{ idField, want string }{
+		{`"id":"list-1",`, `{"id":"list-1","result":{"files":[]}}`},
+		{`"id":null,`, `{"id":null,"result":{"files":[]}}`},
+		{"", ""}, // Notifications do not produce a response.
+	} {
+		request := protocol.Envelope{ClientID: "phone", StreamID: "stream",
+			Message: json.RawMessage(`{` + tc.idField + `"method":"` + protocol.PhoneTransferPrefix + `list"}`)}
+		var replies []protocol.Envelope
+		a.handle(t.Context(), nil, func(reply protocol.Envelope) error {
+			replies = append(replies, reply)
+			return nil
+		}, request, nil)
+		if tc.want == "" && len(replies) == 0 {
+			continue
+		}
+		if len(replies) != 1 || replies[0].Type != protocol.TypeServerMessage ||
+			replies[0].ClientID != request.ClientID || replies[0].StreamID != request.StreamID || string(replies[0].Message) != tc.want {
+			t.Fatalf("request %s: replies = %+v, want %s", request.Message, replies, tc.want)
+		}
+	}
+}
+
 func TestResolvedRequestsAreNotReplayed(t *testing.T) {
 	a := &Agent{owners: map[string]string{"thread": "client"}, approvals: map[string]approval{}}
 	a.forward(mustJSON(map[string]any{"id": 11, "method": "item/commandExecution/requestApproval", "params": map[string]any{"threadId": "thread", "turnId": "turn"}}))

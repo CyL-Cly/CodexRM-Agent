@@ -261,7 +261,12 @@ func (a *Agent) savePhoneReceipt(owner, id string, file attachment) error {
 	}
 	file.Path = ""
 	raw, _ := json.Marshal(file)
-	f, err := os.CreateTemp(dir, ".receipt-")
+	return writePhoneRecord(a.phoneReceipt(owner, id), ".receipt-", raw)
+}
+
+// Publish a complete record in one rename so readers never see a partially written file.
+func writePhoneRecord(path, tempPattern string, raw []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), tempPattern)
 	if err != nil {
 		return err
 	}
@@ -270,5 +275,5 @@ func (a *Agent) savePhoneReceipt(owner, id string, file attachment) error {
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), a.phoneReceipt(owner, id))
+	return os.Rename(f.Name(), path)
 }

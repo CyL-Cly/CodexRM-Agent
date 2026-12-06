@@ -147,16 +147,7 @@ func (a *Agent) recordReceivedPhoneFile(file attachment, sender string) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".received-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, writeErr := f.Write(raw)
-	if err := errors.Join(writeErr, f.Close()); err != nil {
-		return err
-	}
-	if err := os.Rename(f.Name(), filepath.Join(dir, file.ID+".json")); err != nil {
+	if err := writePhoneRecord(filepath.Join(dir, file.ID+".json"), ".received-*", raw); err != nil {
 		return err
 	}
 	items, err := a.receivedPhoneFiles()

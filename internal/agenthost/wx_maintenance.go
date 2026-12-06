@@ -77,7 +77,7 @@ func (h *Host) wxMaintenance(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Host) runWXMaintenance(ctx context.Context, task *wxTask) error {
-	if err := h.updateWXTask(task, func(row *wxTask) { setWXStep(row, "maintenance", "running", "") }); err != nil {
+	if err := h.updateWXStep(task, "maintenance", "running", ""); err != nil {
 		return err
 	}
 	if instance := h.loadWXInstance(); instance != nil && instance.Mode == "taken-over" {
@@ -95,7 +95,7 @@ func (h *Host) runWXMaintenance(ctx context.Context, task *wxTask) error {
 		if err != nil {
 			return err
 		}
-		return h.updateWXTask(task, func(row *wxTask) { setWXStep(row, "maintenance", "completed", "") })
+		return h.updateWXStep(task, "maintenance", "completed", "")
 	}
 	dir := h.wxInstallDirectory()
 	if dir != task.InstallDir {
@@ -157,7 +157,7 @@ func (h *Host) runWXMaintenance(ctx context.Context, task *wxTask) error {
 		err = errors.New("未知的维护操作")
 	}
 	if err == nil {
-		return h.updateWXTask(task, func(row *wxTask) { setWXStep(row, "maintenance", "completed", "") })
+		return h.updateWXStep(task, "maintenance", "completed", "")
 	}
 	return err
 }

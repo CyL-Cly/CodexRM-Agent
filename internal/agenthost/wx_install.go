@@ -86,83 +86,45 @@ func (h *Host) wxStartTakeover(w http.ResponseWriter, r *http.Request) {
 	h.startWXTask(task, h.runWXTakeover)
 }
 
-func (h *Host) updateWXTask(task *wxTask, mutate func(*wxTask)) error {
-	wxRuntime.mu.Lock()
-	defer wxRuntime.mu.Unlock()
-	latest, err := readJSONFile[wxTask](h.wxTaskPath())
-	if err != nil {
-		return err
-	}
-	if latest == nil || latest.ID != task.ID {
-		return errors.New("WeChat task record is missing or was replaced")
-	}
-	mutate(latest)
-	if err := h.saveWXTask(latest); err != nil {
-		return fmt.Errorf("save WeChat task progress: %w", err)
-	}
-	*task = *latest
-	return nil
-}
-
 func (h *Host) runWXInstall(ctx context.Context, task *wxTask) error {
-	fail := func(id string, err error) error {
-		persistErr := h.updateWXTask(task, func(current *wxTask) {
-			setWXStep(current, id, "failed", err.Error())
-		})
-		if persistErr != nil {
-			return errors.Join(err, persistErr)
-		}
-		return err
-	}
-	step := func(id string) error {
-		return h.updateWXTask(task, func(current *wxTask) {
-			setWXStep(current, id, "running", "")
-		})
-	}
-	done := func(id string) error {
-		return h.updateWXTask(task, func(current *wxTask) {
-			setWXStep(current, id, "completed", "")
-		})
-	}
-
-	if err := step("check-env"); err != nil {
+	if err := h.updateWXStep(task, "check-env", "running", ""); err != nil {
 		return err
 	}
 	probe, err := h.collectWXProbe(ctx)
 	if err != nil {
-		return fail("check-env", err)
+		return h.failWXStep(task, "check-env", err)
 	}
 	if !probe.OSSupported {
-		return fail("check-env", errors.New("首批仅支持 Debian、Ubuntu 的 amd64 主机"))
+		return h.failWXStep(task, "check-env", errors.New("首批仅支持 Debian、Ubuntu 的 amd64 主机"))
 	}
 	if probe.Existing != nil && probe.Existing.Found && !wxOwnsCompose(task.InstallDir) {
-		return fail("check-env", errors.New("本机已有微信机器人，请改用「接管已有安装」"))
+		return h.failWXStep(task, "check-env", errors.New("本机已有微信机器人，请改用「接管已有安装」"))
 	}
 	if probe.DiskFreeBytes > 0 && probe.DiskFreeBytes < 4<<30 {
-		return fail("check-env", errors.New("磁盘剩余空间不足 4GB，无法安装"))
+		return h.failWXStep(task, "check-env", errors.New("磁盘剩余空间不足 4GB，无法安装"))
 	}
 	images, err := wxImageLock()
 	if err != nil {
-		return fail("check-env", err)
+		return h.failWXStep(task, "check-env", err)
 	}
 	if !wxOwnsCompose(task.InstallDir) {
 		for _, port := range probe.Ports {
 			if port.InUse {
-				return fail("check-env", fmt.Errorf("本机端口 %d 已占用", port.Port))
+				return h.failWXStep(task, "check-env", fmt.Errorf("本机端口 %d 已占用", port.Port))
 			}
 		}
 	}
-	if err := done("check-env"); err != nil {
+	if err := h.updateWXStep(task, "check-env", "completed", ""); err != nil {
 		return err
 	}
 
-	if err := step("install-docker"); err != nil {
+	if err := h.updateWXStep(task, "install-docker", "running", ""); err != nil {
 		return err
 	}
 	if !probe.Docker.Usable || !probe.Compose.Usable {
 		if err := runWXBootstrap(ctx); err != nil {
 			if !errors.Is(err, errWXBootstrapAuthorization) {
-				return fail("install-docker", err)
+				return h.failWXStep(task, "install-docker", err)
 			}
 			if saveErr := h.updateWXTask(task, func(current *wxTask) {
 				current.PrivilegeCommand = wxHelperCommand()
@@ -174,7 +136,7 @@ func (h *Host) runWXInstall(ctx context.Context, task *wxTask) error {
 		}
 		if status := wxDockerStatus(ctx); !status.Usable {
 			if !status.socketPermissionDenied {
-				return fail("install-docker", errors.New(status.Error))
+				return h.failWXStep(task, "install-docker", errors.New(status.Error))
 			}
 			message := "Docker 已安装，请为当前 Agent 账号授权访问 Docker，然后重启 Agent 并重试。"
 			if account, err := user.Current(); err == nil && validWXLocalUser(account.Username) {
@@ -186,70 +148,70 @@ func (h *Host) runWXInstall(ctx context.Context, task *wxTask) error {
 				}
 				return errors.New(message)
 			}
-			return fail("install-docker", errors.New(message))
+			return h.failWXStep(task, "install-docker", errors.New(message))
 		}
 		if status := wxComposeStatus(ctx); !status.Usable {
-			return fail("install-docker", fmt.Errorf("Docker 已启动，但 Compose 插件不可用: %s", status.Error))
+			return h.failWXStep(task, "install-docker", fmt.Errorf("Docker 已启动，但 Compose 插件不可用: %s", status.Error))
 		}
 	}
-	if err := done("install-docker"); err != nil {
+	if err := h.updateWXStep(task, "install-docker", "completed", ""); err != nil {
 		return err
 	}
 
-	if err := step("prepare-files"); err != nil {
+	if err := h.updateWXStep(task, "prepare-files", "running", ""); err != nil {
 		return err
 	}
 	if err := prepareWXInstallDir(ctx, task.InstallDir, images, task.OptionalServices); err != nil {
-		return fail("prepare-files", err)
+		return h.failWXStep(task, "prepare-files", err)
 	}
-	if err := done("prepare-files"); err != nil {
+	if err := h.updateWXStep(task, "prepare-files", "completed", ""); err != nil {
 		return err
 	}
 
-	if err := step("pull-images"); err != nil {
+	if err := h.updateWXStep(task, "pull-images", "running", ""); err != nil {
 		return err
 	}
 	if err := h.pullWXImages(ctx, task, images, task.OptionalServices); err != nil {
-		return fail("pull-images", err)
+		return h.failWXStep(task, "pull-images", err)
 	}
-	if err := done("pull-images"); err != nil {
+	if err := h.updateWXStep(task, "pull-images", "completed", ""); err != nil {
 		return err
 	}
 
-	if err := step("start-services"); err != nil {
+	if err := h.updateWXStep(task, "start-services", "running", ""); err != nil {
 		return err
 	}
 	if err := wxCompose(ctx, task.InstallDir, "up", "-d", "--pull", "never"); err != nil {
-		return fail("start-services", err)
+		return h.failWXStep(task, "start-services", err)
 	}
-	if err := done("start-services"); err != nil {
+	if err := h.updateWXStep(task, "start-services", "completed", ""); err != nil {
 		return err
 	}
 
-	if err := step("wait-healthy"); err != nil {
+	if err := h.updateWXStep(task, "wait-healthy", "running", ""); err != nil {
 		return err
 	}
 	token, err := wxInstallLoginToken(task.InstallDir)
 	if err != nil {
-		return fail("wait-healthy", err)
+		return h.failWXStep(task, "wait-healthy", err)
 	}
 	client, err := waitWXHealthy(ctx, token, 3*time.Minute)
 	if err != nil {
-		return fail("wait-healthy", err)
+		return h.failWXStep(task, "wait-healthy", err)
 	}
-	if err := done("wait-healthy"); err != nil {
+	if err := h.updateWXStep(task, "wait-healthy", "completed", ""); err != nil {
 		return err
 	}
 	if err := h.ensureWXRelay(ctx); err != nil {
-		return fail("wait-healthy", err)
+		return h.failWXStep(task, "wait-healthy", err)
 	}
-	if err := step("create-robot"); err != nil {
+	if err := h.updateWXStep(task, "create-robot", "running", ""); err != nil {
 		return err
 	}
 	if err = client.ensureFirstRobot(ctx); err != nil {
-		return fail("create-robot", err)
+		return h.failWXStep(task, "create-robot", err)
 	}
-	if err := done("create-robot"); err != nil {
+	if err := h.updateWXStep(task, "create-robot", "completed", ""); err != nil {
 		return err
 	}
 	if err = writeJSONFile(h.wxAdminSecretPath(), token); err != nil {
@@ -265,26 +227,10 @@ func (h *Host) runWXInstall(ctx context.Context, task *wxTask) error {
 func (h *Host) runWXTakeover(ctx context.Context, task *wxTask) error {
 	fail := func(id string, err error) error {
 		wxTakeoverTokens.Delete(task.ID)
-		persistErr := h.updateWXTask(task, func(current *wxTask) {
-			setWXStep(current, id, "failed", err.Error())
-		})
-		if persistErr != nil {
-			return errors.Join(err, persistErr)
-		}
-		return err
-	}
-	step := func(id string) error {
-		return h.updateWXTask(task, func(current *wxTask) {
-			setWXStep(current, id, "running", "")
-		})
-	}
-	done := func(id string) error {
-		return h.updateWXTask(task, func(current *wxTask) {
-			setWXStep(current, id, "completed", "")
-		})
+		return h.failWXStep(task, id, err)
 	}
 
-	if err := step("detect"); err != nil {
+	if err := h.updateWXStep(task, "detect", "running", ""); err != nil {
 		return err
 	}
 	probe, err := h.collectWXProbe(ctx)
@@ -298,11 +244,11 @@ func (h *Host) runWXTakeover(ctx context.Context, task *wxTask) error {
 	if task.InstallDir != "" {
 		existing.ComposeDir = task.InstallDir
 	}
-	if err := done("detect"); err != nil {
+	if err := h.updateWXStep(task, "detect", "completed", ""); err != nil {
 		return err
 	}
 
-	if err := step("verify-credentials"); err != nil {
+	if err := h.updateWXStep(task, "verify-credentials", "running", ""); err != nil {
 		return err
 	}
 	pending, _ := wxTakeoverTokens.Load(task.ID)
@@ -333,11 +279,11 @@ func (h *Host) runWXTakeover(ctx context.Context, task *wxTask) error {
 		return fail("verify-credentials", err)
 	}
 	wxTakeoverTokens.Delete(task.ID)
-	if err := done("verify-credentials"); err != nil {
+	if err := h.updateWXStep(task, "verify-credentials", "completed", ""); err != nil {
 		return err
 	}
 
-	if err := step("snapshot"); err != nil {
+	if err := h.updateWXStep(task, "snapshot", "running", ""); err != nil {
 		return err
 	}
 	rows, err := client.robots(ctx)
@@ -348,18 +294,18 @@ func (h *Host) runWXTakeover(ctx context.Context, task *wxTask) error {
 	if err := writeJSONFile(h.wxAdminSecretPath(), token); err != nil {
 		return fail("snapshot", err)
 	}
-	if err := done("snapshot"); err != nil {
+	if err := h.updateWXStep(task, "snapshot", "completed", ""); err != nil {
 		return err
 	}
 
-	if err := step("probe-capabilities"); err != nil {
+	if err := h.updateWXStep(task, "probe-capabilities", "running", ""); err != nil {
 		return err
 	}
 	for i := range existing.Accounts {
 		account := inspectWXAccount(ctx, existing.Accounts[i].ID)
 		existing.Accounts[i].Capabilities = account.Capabilities
 	}
-	if err := done("probe-capabilities"); err != nil {
+	if err := h.updateWXStep(task, "probe-capabilities", "completed", ""); err != nil {
 		return err
 	}
 

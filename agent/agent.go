@@ -912,112 +912,82 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 		a.respond(send, env, nil, errors.New(protocol.FileTransferDirectRequired))
 		return
 	}
-	if req.Method == closeCodexDesktopMethod {
-		if len(req.ID) != 0 && string(req.ID) != "null" {
-			result, err := a.closeCodexDesktop(ctx, params)
-			a.respond(send, env, mustJSON(result), err)
+	method := req.Method
+	var result any
+	var raw json.RawMessage
+	var err error
+	switch {
+	case method == closeCodexDesktopMethod:
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			return
 		}
-		return
-	}
-	if strings.HasPrefix(req.Method, protocol.PhoneTransferPrefix) {
-		if len(req.ID) != 0 {
-			result, err := a.phoneTransferRPC(ctx, env.ClientID, req.Method, params, direct)
-			a.respond(send, env, mustJSON(result), err)
+		result, err = a.closeCodexDesktop(ctx, params)
+	case strings.HasPrefix(method, protocol.PhoneTransferPrefix):
+		if len(req.ID) == 0 {
+			return
 		}
-		return
-	}
-	if strings.HasPrefix(req.Method, protocol.DirectFilePrefix) {
-		if len(req.ID) != 0 {
-			result, err := a.directFileRPC(ctx, app, direct, req.Method, params)
-			a.respond(send, env, mustJSON(result), err)
+		result, err = a.phoneTransferRPC(ctx, env.ClientID, method, params, direct)
+	case strings.HasPrefix(method, protocol.DirectFilePrefix):
+		if len(req.ID) == 0 {
+			return
 		}
-		return
-	}
-	if strings.HasPrefix(req.Method, "codexrm/provider/") {
+		result, err = a.directFileRPC(ctx, app, direct, method, params)
+	case strings.HasPrefix(method, "codexrm/provider/"):
 		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		result, err := a.providerSettingsRPC(callCtx, app, req.Method, req.Params, direct != nil || a.localEvent != nil)
-		a.respond(send, env, mustJSON(result), err)
-		return
-	}
-	if req.Method == "codexrm/model/list" {
+		result, err = a.providerSettingsRPC(callCtx, app, method, req.Params, direct != nil || a.localEvent != nil)
+	case method == "codexrm/model/list":
 		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		result, err := a.modelCatalog(callCtx, app)
-		a.respond(send, env, mustJSON(result), err)
-		return
-	}
-	if req.Method == "codexrm/visualization/read" {
-		result, err := a.readVisualization(ctx, app, params)
-		a.respond(send, env, mustJSON(result), err)
-		return
-	}
-	if req.Method == "codexrm/thread/snapshot" {
+		result, err = a.modelCatalog(callCtx, app)
+	case method == "codexrm/visualization/read":
+		result, err = a.readVisualization(ctx, app, params)
+	case method == "codexrm/thread/snapshot":
 		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		result, err := a.threadSnapshot(callCtx, app, params)
+		raw, err = a.threadSnapshot(callCtx, app, params)
 		if err == nil {
-			a.mentionedFiles.addThread(result)
+			a.mentionedFiles.addThread(raw)
 		}
-		a.respond(send, env, result, err)
-		return
-	}
-	switch req.Method {
-	case "codexrm/thread/search", "codexrm/thread/pins", "codexrm/thread/pin", "codexrm/thread/related":
+	case method == "codexrm/thread/search", method == "codexrm/thread/pins", method == "codexrm/thread/pin", method == "codexrm/thread/related":
 		callCtx, cancel := context.WithTimeout(ctx, 40*time.Second)
 		defer cancel()
-		result, err := a.conversationRPC(callCtx, app, req.Method, params)
-		a.respond(send, env, mustJSON(result), err)
-		return
-	}
-	if req.Method == "codexrm/workspace/diff" {
+		result, err = a.conversationRPC(callCtx, app, method, params)
+	case method == "codexrm/workspace/diff":
 		callCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		result, err := a.workspaceDiff(callCtx, app, params)
-		a.respond(send, env, mustJSON(result), err)
-		return
-	}
-	if strings.HasPrefix(req.Method, "codexrm/queue/") {
-		result, err := a.queueRPC(ctx, app, env.ClientID, req.Method, params)
-		a.respond(send, env, mustJSON(result), err)
-		return
-	}
-	if strings.HasPrefix(req.Method, "codexrm/attachment/") || strings.HasPrefix(req.Method, protocol.ChatImagePrefix) {
-		result, err := a.attachmentRPC(env.ClientID, req.Method, params, direct)
-		a.respond(send, env, mustJSON(result), err)
-		return
-	}
-	if req.Method == "codexrm/image/read" {
-		result, err := a.remoteImage(ctx, app, params)
-		a.respond(send, env, mustJSON(result), err)
-		return
-	}
-	if req.Method == switchProviderMethod {
+		result, err = a.workspaceDiff(callCtx, app, params)
+	case strings.HasPrefix(method, "codexrm/queue/"):
+		result, err = a.queueRPC(ctx, app, env.ClientID, method, params)
+	case strings.HasPrefix(method, "codexrm/attachment/"), strings.HasPrefix(method, protocol.ChatImagePrefix):
+		result, err = a.attachmentRPC(env.ClientID, method, params, direct)
+	case method == "codexrm/image/read":
+		result, err = a.remoteImage(ctx, app, params)
+	case method == switchProviderMethod:
 		callCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
-		result, err := a.callThread(callCtx, app, env.ClientID, req.Method, params)
-		a.respond(send, env, result, err)
-		return
+		raw, err = a.callThread(callCtx, app, env.ClientID, method, params)
+	case strings.HasPrefix(method, "codexrm/"):
+		result, err = a.workspaceRPC(method, params)
+	default:
+		if method == "thread/start" && params["cwd"] == nil {
+			params["cwd"] = a.cfg.Cwd
+		}
+		if len(req.ID) == 0 {
+			_ = app.Notify(method, params)
+			return
+		}
+		callCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		raw, err = a.callThread(callCtx, app, env.ClientID, method, params)
+		if err == nil {
+			a.mentionedFiles.addHistory(method, params, raw)
+		}
 	}
-	if strings.HasPrefix(req.Method, "codexrm/") {
-		result, err := a.workspaceRPC(req.Method, params)
-		a.respond(send, env, mustJSON(result), err)
-		return
+	if result != nil {
+		raw = mustJSON(result)
 	}
-	if req.Method == "thread/start" && params["cwd"] == nil {
-		params["cwd"] = a.cfg.Cwd
-	}
-	if len(req.ID) == 0 {
-		_ = app.Notify(req.Method, params)
-		return
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
-	result, e := a.callThread(callCtx, app, env.ClientID, req.Method, params)
-	if e == nil {
-		a.mentionedFiles.addHistory(req.Method, params, result)
-	}
-	a.respond(send, env, result, e)
+	a.respond(send, env, raw, err)
 }
 func (a *Agent) respond(send sendEnvelope, env protocol.Envelope, result json.RawMessage, err error) {
 	var req struct {
