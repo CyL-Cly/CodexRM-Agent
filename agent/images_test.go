@@ -2,10 +2,15 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"github.com/CyL-Cly/CodexRM-Agent/internal/appserver"
 )
 
 func TestReadImageChunksAndRelativePaths(t *testing.T) {
@@ -80,4 +85,90 @@ func TestReadImageRejectsOtherFilesAndInvalidOffsets(t *testing.T) {
 	if _, err := a.readImage(map[string]any{"path": large, "offset": float64(0)}); err == nil {
 		t.Fatal("accepted oversized image")
 	}
+}
+
+func TestRelayHistoryImageScope(t *testing.T) {
+	workspace, artifacts, outside := t.TempDir(), t.TempDir(), t.TempDir()
+	artifacts, err := filepath.EvalSymlinks(artifacts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private := filepath.Join(workspace, "agent-state")
+	if err := os.Mkdir(private, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const png64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="
+	png, _ := base64.StdEncoding.DecodeString(png64)
+	qr := filepath.Join(artifacts, "agent pair.png")
+	unrelated := filepath.Join(outside, "outside.png")
+	for _, path := range []string{
+		filepath.Join(workspace, "preview.png"), filepath.Join(workspace, "unlisted.png"), filepath.Join(workspace, "generated.png"),
+		filepath.Join(private, "secret.png"), qr, unrelated,
+	} {
+		if err := os.WriteFile(path, png, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(workspace, "fake.png"), []byte("not a picture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	mock, err := appserver.StartMock("127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mock.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	app, err := appserver.Dial(ctx, "ws://"+mock.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+	start := func(cwd string) string {
+		t.Helper()
+		result, err := app.Call(ctx, "thread/start", map[string]any{"cwd": cwd})
+		var data struct{ Thread struct{ ID string } }
+		if err != nil || json.Unmarshal(result, &data) != nil || data.Thread.ID == "" {
+			t.Fatalf("thread/start: %s, %v", result, err)
+		}
+		return data.Thread.ID
+	}
+	thread, differentThread := start(workspace), start(outside)
+	// Even when arbitrary direct file management is allowed, the relay is restricted.
+	a := &Agent{cfg: Config{Cwd: workspace, DataDir: private, AllowFileManagement: true}}
+	add := func(item assistantFileItem) { a.mentionedFiles.addItem(thread, item) }
+	add(assistantFileItem{Type: "userMessage", Text: "![unlisted](unlisted.png)"})
+	add(assistantFileItem{Type: "agentMessage", Text: "![preview](./preview.png)\n\n![QR](<sandbox:" + filepath.ToSlash(qr) + ">)\n\n" +
+		"![outside](<" + filepath.ToSlash(unrelated) + ">)\n\n![not an image](fake.png)\n\n![state](agent-state/secret.png)"})
+	add(assistantFileItem{Type: "imageGeneration", SavedPath: "generated.png"})
+	if a.mentionedFiles.contains(thread, "generated.png") {
+		t.Fatal("structured image metadata granted an ordinary file download")
+	}
+	request := func(thread, path, scope string) (any, error) {
+		return a.readRelayHistoryImage(ctx, app, map[string]any{"threadId": thread, "path": path, "scope": scope, "cwd": outside, "offset": float64(0)}, artifacts)
+	}
+	for _, path := range []string{"./preview.png", qr, "generated.png"} {
+		got, err := request(thread, path, "")
+		if err != nil || got.(map[string]any)["data"] != png64 {
+			t.Fatalf("read %s = %v, %v", path, got, err)
+		}
+	}
+	for _, req := range []struct{ thread, path, scope string }{
+		{thread, "unlisted.png", ""}, {thread, "preview.png", "computer"}, {differentThread, "preview.png", ""}, {differentThread, qr, ""},
+		{thread, "fake.png", ""}, {thread, unrelated, ""}, {thread, "agent-state/secret.png", ""}, {thread, "a/../preview.png", ""},
+	} {
+		if got, err := request(req.thread, req.path, req.scope); err == nil || got != nil {
+			t.Fatalf("relayed unauthorized image %+v: %v, %v", req, got, err)
+		}
+	}
+	t.Run("symlink does not escape output root", func(t *testing.T) {
+		alias := filepath.Join(artifacts, "alias.png")
+		if err := os.Symlink(unrelated, alias); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		add(assistantFileItem{Type: "agentMessage", Text: "![alias](<sandbox:" + filepath.ToSlash(alias) + ">)"})
+		if _, err := request(thread, alias, ""); err == nil {
+			t.Fatal("relayed a symlink")
+		}
+	})
 }

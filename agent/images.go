@@ -11,7 +11,42 @@ import (
 	"strings"
 
 	"github.com/CyL-Cly/CodexRM-Agent/internal/appserver"
+	"github.com/CyL-Cly/CodexRM-Server/protocol"
 )
+
+const (
+	relayHistoryImageMethod = protocol.ChatImagePrefix + "readHistory"
+	sandboxImageRoot        = "/mnt/data"
+)
+
+// Relayed previews never inherit the unrestricted, direct-only file management
+// permission. The file must be referenced by Codex in this thread and stay
+// inside its real workspace or the fixed local sandbox output directory.
+func (a *Agent) readRelayHistoryImage(ctx context.Context, app *appserver.Client, params map[string]any, artifacts string) (any, error) {
+	thread, _ := params["threadId"].(string)
+	path, _ := params["path"].(string)
+	path = mentionedPathKey(path)
+	if app == nil || !a.supportsDirectFiles() || params["scope"] == "computer" || path == "" || !a.mentionedFiles.containsImage(thread, path) {
+		return nil, fmt.Errorf("只能预览当前会话中 Codex 引用的图片")
+	}
+	if filepath.IsAbs(artifacts) && filepath.IsAbs(path) && pathInside(artifacts, path) {
+		// Do not let a symlink reconfigure the allowed output root.
+		base, err := filepath.EvalSymlinks(artifacts)
+		if err != nil || base != artifacts {
+			return nil, fmt.Errorf("无法打开图片输出目录")
+		}
+		rel, err := localDirectFilePath(base, path)
+		if err != nil || rel == "." {
+			return nil, fmt.Errorf("无效的图片路径")
+		}
+		return a.readRootedImage(base, rel, params)
+	}
+	base, rel, err := threadWorkspaceFile(ctx, app, thread, path)
+	if err != nil {
+		return nil, fmt.Errorf("图片不在会话工作目录或图片输出目录内")
+	}
+	return a.readRootedImage(base, rel, params)
+}
 
 func (a *Agent) remoteImage(ctx context.Context, app *appserver.Client, params map[string]any) (any, error) {
 	if a.allowsFileManagement() {
@@ -21,6 +56,10 @@ func (a *Agent) remoteImage(ctx context.Context, app *appserver.Client, params m
 	if err != nil {
 		return nil, err
 	}
+	return a.readRootedImage(base, path, params)
+}
+
+func (a *Agent) readRootedImage(base, path string, params map[string]any) (any, error) {
 	root, before, err := checkedDirectRoot(base, path, a.directPrivatePath())
 	if err != nil {
 		return nil, err

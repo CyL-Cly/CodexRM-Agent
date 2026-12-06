@@ -584,10 +584,16 @@ func (a *Agent) forward(raw json.RawMessage) {
 		} `json:"turn"`
 	}
 	_ = json.Unmarshal(m["params"], &meta)
-	if method == "item/completed" {
+	switch method {
+	case "item/completed":
 		var item struct{ Item assistantFileItem }
 		if json.Unmarshal(m["params"], &item) == nil {
 			a.mentionedFiles.addItem(meta.ThreadID, item.Item)
+		}
+	case "turn/completed":
+		var turn struct{ Turn assistantFileTurn }
+		if json.Unmarshal(m["params"], &turn) == nil {
+			a.mentionedFiles.addTurns(meta.ThreadID, []assistantFileTurn{turn.Turn})
 		}
 	}
 	a.mu.Lock()
@@ -876,7 +882,7 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 				return
 			}
 		}
-		a.respond(send, env, mustJSON(map[string]any{"name": a.cfg.Name, "cwd": a.cfg.Cwd, "mock": a.cfg.Mock, "version": release.VersionName, "os": runtime.GOOS, "workspaces": true, "threadSnapshots": true, "inlineVisualizations": a.supportsDirectFiles(), "conversationTools": true, "providerModels": true, "providerManagement": a.supportsProviderManagement(), "sameModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "", "threadModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "" && a.cfg.DataDir != "", "messageQueue": true, "images": a.localEvent == nil, "directFiles": a.localEvent == nil && a.allowsFileManagement(), "computerFiles": a.localEvent == nil && a.allowsFileManagement(), "mentionedFileDownloads": a.localEvent == nil && a.supportsDirectFiles(), "attachments": map[string]any{"maxSize": attachmentMaxSize, "chunkSize": attachmentChunkSize, "relayImages": true}, "phoneTransfer": a.localEvent == nil, "phoneTransferBatches": a.localEvent == nil && desktop.ReceivesFiles, "desktopShare": a.localEvent == nil && a.cfg.AllowFileManagement && desktop.ReceivesFiles, "remoteUpdate": a.cfg.CheckForUpdate != nil, "closeCodexDesktop": env.ClientKind != protocol.ClientKindRobot && a.supportsCodexDesktopClose(), "transport": map[bool]string{true: "websocket", false: "stdio"}[a.cfg.AppServerURL != ""]}), nil)
+		a.respond(send, env, mustJSON(map[string]any{"name": a.cfg.Name, "cwd": a.cfg.Cwd, "mock": a.cfg.Mock, "version": release.VersionName, "os": runtime.GOOS, "workspaces": true, "threadSnapshots": true, "inlineVisualizations": a.supportsDirectFiles(), "conversationTools": true, "providerModels": true, "providerManagement": a.supportsProviderManagement(), "sameModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "", "threadModelProviderSwitch": !a.cfg.Mock && a.cfg.AppServerURL == "" && a.cfg.DataDir != "", "messageQueue": true, "images": a.localEvent == nil, "directFiles": a.localEvent == nil && a.allowsFileManagement(), "computerFiles": a.localEvent == nil && a.allowsFileManagement(), "mentionedFileDownloads": a.localEvent == nil && a.supportsDirectFiles(), "attachments": map[string]any{"maxSize": attachmentMaxSize, "chunkSize": attachmentChunkSize, "relayImages": true, "relayHistoryImages": a.supportsDirectFiles()}, "phoneTransfer": a.localEvent == nil, "phoneTransferBatches": a.localEvent == nil && desktop.ReceivesFiles, "desktopShare": a.localEvent == nil && a.cfg.AllowFileManagement && desktop.ReceivesFiles, "remoteUpdate": a.cfg.CheckForUpdate != nil, "closeCodexDesktop": env.ClientKind != protocol.ClientKindRobot && a.supportsCodexDesktopClose(), "transport": map[bool]string{true: "websocket", false: "stdio"}[a.cfg.AppServerURL != ""]}), nil)
 		a.mu.Lock()
 		pending := []approval{}
 		for _, p := range a.approvals {
@@ -959,6 +965,8 @@ func (a *Agent) handle(ctx context.Context, app *appserver.Client, send sendEnve
 		result, err = a.workspaceDiff(callCtx, app, params)
 	case strings.HasPrefix(method, "codexrm/queue/"):
 		result, err = a.queueRPC(ctx, app, env.ClientID, method, params)
+	case method == relayHistoryImageMethod:
+		result, err = a.readRelayHistoryImage(ctx, app, params, sandboxImageRoot)
 	case strings.HasPrefix(method, "codexrm/attachment/"), strings.HasPrefix(method, protocol.ChatImagePrefix):
 		result, err = a.attachmentRPC(env.ClientID, method, params, direct)
 	case method == "codexrm/image/read":

@@ -3,6 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,6 +18,8 @@ import (
 	"github.com/CyL-Cly/CodexRM-Server/securechannel"
 	"github.com/CyL-Cly/CodexRM-Server/server"
 )
+
+const relayPreviewPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="
 
 func TestBrowserNoiseInteroperatesWithAgentThroughHTTP(t *testing.T) {
 	node, err := exec.LookPath("node")
@@ -43,6 +46,13 @@ func TestBrowserNoiseInteroperatesWithAgentThroughHTTP(t *testing.T) {
 	}))
 	t.Cleanup(func() { s.Close(); h.Close() })
 	cfg := agent.Config{Cwd: t.TempDir(), DataDir: t.TempDir(), ServerURL: h.URL, SecureRelay: true, Mock: true, NoAutoPair: true}
+	png, err := base64.StdEncoding.DecodeString(relayPreviewPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfg.Cwd, "relay-preview.png"), png, 0600); err != nil {
+		t.Fatal(err)
+	}
 	issuer, err := agent.New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +80,7 @@ func TestBrowserNoiseInteroperatesWithAgentThroughHTTP(t *testing.T) {
 	}
 	cmd := exec.CommandContext(ctx, node, "--input-type=module", "-", h.URL)
 	cmd.Dir = serverWebDir(t)
-	cmd.Stdin = strings.NewReader(strings.ReplaceAll(browserNoiseTest, "TEST_INVITATION", invite.PairingCode))
+	cmd.Stdin = strings.NewReader(strings.NewReplacer("TEST_INVITATION", invite.PairingCode, "TEST_PNG", relayPreviewPNG).Replace(browserNoiseTest))
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("browser/Agent secure relay interop: %v\n%s", err, b)
 	}
@@ -108,22 +118,46 @@ assert.notEqual(key, invitation.secret);
 assert.equal((await request('/api/v2/client/route')).status, 409);
 assert.equal((await request('/api/v1/client/claim')).status, 426);
 let sent = 0;
-const rpc = () => new Promise((resolve, reject) => {
+const session = scenario => new Promise((resolve, reject) => {
   const socket = new WebSocket(endpoint, ['codexrm', 'codexrm.token.' + result.token]);
-  const timer = setTimeout(() => done(new Error('Secure RPC timeout')), 5000);
+  const timer = setTimeout(() => done(new Error('Secure RPC timeout')), 10000);
+  const pending = new Map();
+  let completed;
   function done(error) { clearTimeout(timer); socket.close(); error ? reject(error) : resolve(); }
+  const rpc = (method, params) => new Promise((resolve, reject) => {
+    const id = ++sent;
+    pending.set(id, {resolve, reject});
+    if (!secure.send({type: 'client_message', message: {id, method, params}})) reject(new Error('RPC not sent'));
+  });
   const secure = connectSecure(socket, result.clientId, key, {
-    onReady() {
-      assert.equal(secure.send({type: 'client_message', message: {id: ++sent, method: 'codexrm/info'}}), true);
-    },
-    onMessage(packet) {
-      try { assert.equal(packet.message.id, sent); assert.equal(packet.message.result.mock, true); done(); }
-      catch (error) { done(error); }
+    onReady() { Promise.resolve().then(() => scenario(rpc, () => new Promise(resolve => {completed = resolve;}))).then(() => done(), done); },
+    onMessage({ message }) {
+      if (message?.method === 'turn/completed') completed?.(message.params);
+      const reply = pending.get(message?.id);
+      if (!reply) return;
+      pending.delete(message.id);
+      message.error ? reply.reject(new Error(message.error.message)) : reply.resolve(message.result);
     },
     onFailure: done,
   });
   socket.onmessage = event => secure.consume(JSON.parse(event.data));
 });
-await rpc();
-await rpc();
+await session(async (rpc, waitForTurn) => {
+  const info = await rpc('codexrm/info');
+  assert.equal(info.mock, true);
+  assert.equal(info.attachments.relayHistoryImages, true);
+  const {thread} = await rpc('thread/start');
+  const params = {threadId: thread.id, path: 'relay-preview.png', offset: 0};
+  const read = 'codexrm/chatImage/readHistory';
+  await assert.rejects(rpc(read, params), 'unreferenced image returned through relay');
+  const completed = waitForTurn();
+  await rpc('turn/start', {threadId: thread.id, input: [{type: 'text', text: '![Preview](./relay-preview.png)'}]});
+  assert.equal((await completed).threadId, thread.id);
+  const picture = await rpc(read, params);
+  assert.equal(picture.file.mimeType, 'image/png');
+  assert.equal(picture.offset, picture.file.size);
+  assert.equal(picture.data, 'TEST_PNG');
+  await assert.rejects(rpc('codexrm/image/read', params), /P2P/);
+});
+await session(async (rpc) => assert.equal((await rpc('codexrm/info')).mock, true));
 `

@@ -61,9 +61,12 @@ type mentionedFileIndex struct {
 type mentionedFile struct {
 	thread, path  string
 	visualization bool
+	imageOnly     bool
 }
 
-type assistantFileItem struct{ Type, Text string }
+type assistantFileItem struct {
+	Type, Text, Path, SavedPath, OutputPath, ImageURL, URL string
+}
 
 type assistantFileTurn struct{ Items []assistantFileItem }
 
@@ -115,7 +118,9 @@ func localMentionDestination(raw []byte) string {
 		path = u.Path
 	} else {
 		var err error
-		dest = strings.TrimPrefix(dest, "sandbox:")
+		if strings.HasPrefix(strings.ToLower(dest), "sandbox:") {
+			dest = dest[len("sandbox:"):]
+		}
 		if strings.ContainsAny(dest, "?#") {
 			return ""
 		}
@@ -152,7 +157,21 @@ func mentionedPathKey(path string) string {
 }
 
 func (s *mentionedFileIndex) addItem(thread string, item assistantFileItem) {
-	if thread == "" || len(thread) > 128 || item.Type != "agentMessage" ||
+	if thread == "" || len(thread) > 128 {
+		return
+	}
+	if item.Type == "imageView" || item.Type == "imageGeneration" {
+		for _, src := range []string{item.Path, item.SavedPath, item.OutputPath, item.ImageURL, item.URL} {
+			if src != "" {
+				if p := localMentionDestination([]byte(src)); p != "" {
+					s.addPaths([]mentionedFile{{thread: thread, path: p, imageOnly: true}})
+				}
+				break // Use the same first path as the Web renderer.
+			}
+		}
+		return
+	}
+	if item.Type != "agentMessage" ||
 		!strings.Contains(item.Text, "[") && !strings.Contains(item.Text, visualizationRefPrefix) && !strings.Contains(item.Text, visualizationDirective) {
 		return
 	}
@@ -187,6 +206,10 @@ func (s *mentionedFileIndex) addItem(thread string, item assistantFileItem) {
 		}
 		return ast.WalkContinue, nil
 	})
+	s.addPaths(paths)
+}
+
+func (s *mentionedFileIndex) addPaths(paths []mentionedFile) {
 	if len(paths) == 0 {
 		return
 	}
@@ -217,8 +240,18 @@ func (s *mentionedFileIndex) contains(thread, path string) bool {
 func (s *mentionedFileIndex) containsKind(thread, path string, visualization bool) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.seen[mentionedFile{thread, mentionedPathKey(path), visualization}]
+	_, ok := s.seen[mentionedFile{thread: thread, path: mentionedPathKey(path), visualization: visualization}]
 	return ok
+}
+
+func (s *mentionedFileIndex) containsImage(thread, path string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	key := mentionedFile{thread: thread, path: mentionedPathKey(path)}
+	_, linked := s.seen[key]
+	key.imageOnly = true
+	_, rendered := s.seen[key]
+	return linked || rendered
 }
 
 func (a *Agent) mentionedFileLocation(ctx context.Context, app *appserver.Client, params map[string]any) (base, rel string, err error) {
