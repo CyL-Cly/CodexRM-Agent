@@ -72,17 +72,54 @@ func (d *directSession) send(env protocol.Envelope) error {
 	}
 }
 
+const (
+	relayEventQueueSlots = 256
+	relayEventQueueBytes = 2 * protocol.MaxEnvelopeSize
+	// Leave room for authoritative item/turn events and approval requests
+	// even when the live stream gets ahead of the WebSocket writer.
+	relayStreamingSlots = relayEventQueueSlots - 64
+	relayStreamingBytes = relayEventQueueBytes - (8 << 20)
+)
+
 type relayEventQueue struct {
-	conn   *websocket.Conn
-	frames chan []byte
-	bytes  atomic.Int64
+	conn          *websocket.Conn
+	frames        chan []byte
+	bytes         atomic.Int64
+	droppedStream bool
+	overflowed    bool
 }
 
 func newRelayEventQueue(conn *websocket.Conn) *relayEventQueue {
-	return &relayEventQueue{conn: conn, frames: make(chan []byte, 64)}
+	return &relayEventQueue{conn: conn, frames: make(chan []byte, relayEventQueueSlots)}
 }
 
+// These are incremental previews; item/completed contains the authoritative
+// item. Never classify JSON-RPC requests or other lifecycle events as previews.
+func relayStreamingPreview(env protocol.Envelope) bool {
+	if env.Type != protocol.TypeServerMessage {
+		return false
+	}
+	var note struct {
+		Method string
+		ID     json.RawMessage
+	}
+	if json.Unmarshal(env.Message, &note) != nil || len(note.ID) != 0 {
+		return false
+	}
+	switch note.Method {
+	case "item/agentMessage/delta", "item/plan/delta", "item/reasoning/textDelta",
+		"item/reasoning/summaryTextDelta", "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+		return true
+	default:
+		return false
+	}
+}
+
+// Called under Agent.eventMu so producers cannot consume each other's reserve.
 func (q *relayEventQueue) enqueue(env protocol.Envelope) {
+	if q.overflowed {
+		return
+	}
 	if len(env.Message) > protocol.MaxEnvelopeSize {
 		log.Print("discarded relay event exceeding the wire limit")
 		return
@@ -94,7 +131,15 @@ func (q *relayEventQueue) enqueue(env protocol.Envelope) {
 		return
 	}
 	size := int64(len(frame))
-	if q.bytes.Add(size) <= 2*protocol.MaxEnvelopeSize {
+	// Check the method only under pressure, not for every streamed token.
+	if (len(q.frames) >= relayStreamingSlots || q.bytes.Load()+size > relayStreamingBytes) && relayStreamingPreview(env) {
+		if !q.droppedStream {
+			q.droppedStream = true
+			log.Print("relay event queue busy: dropping excess streaming previews; preserving the connection")
+		}
+		return
+	}
+	if q.bytes.Add(size) <= relayEventQueueBytes {
 		select {
 		case q.frames <- frame:
 			return
@@ -102,7 +147,10 @@ func (q *relayEventQueue) enqueue(env protocol.Envelope) {
 		}
 	}
 	q.bytes.Add(-size)
-	// Reconnect to refresh client state when the relay cannot keep up.
+	// If a critical event cannot be queued, reconnect so clients refresh
+	// their state rather than silently miss the event.
+	q.overflowed = true
+	log.Print("relay event queue full: reconnecting to resync critical events")
 	_ = q.conn.Close()
 }
 
