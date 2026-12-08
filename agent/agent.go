@@ -94,7 +94,6 @@ type Config struct {
 	ServerURL, AppServerURL, AppServerToken, Name, DataDir, InstallationID, EnrollmentKey, CodexPath, Cwd, MockAddr string
 	CCSwitchDB                                                                                                      string
 	ProviderDir                                                                                                     string // Directory for Agent-managed model providers.
-	QQBotSettingsPath                                                                                               string // Optional local QQ Open Platform binding.
 	OneBotSettingsPath                                                                                              string // Optional OneBot 11 configuration; empty disables the local adapter.
 	Mock                                                                                                            bool
 	SecureRelay                                                                                                     bool
@@ -151,10 +150,6 @@ type Agent struct {
 	oneBotOpMu     sync.Mutex
 	oneBot         *oneBotRuntime
 	oneBotErr      string
-	qqBotMu        sync.RWMutex
-	qqBotOpMu      sync.Mutex
-	qqBot          *oneBotRuntime
-	qqBotErr       string
 
 	textMu           sync.Mutex
 	textApp          *appserver.Client
@@ -479,9 +474,6 @@ func (a *Agent) Run(ctx context.Context) error {
 			// A local bot configuration must not take down browser access to Codex.
 			log.Printf("OneBot startup failed; continuing without OneBot: %v", e)
 		}
-		if err := a.startConfiguredQQBot(appCtx, app); err != nil {
-			log.Printf("QQ bot startup failed; continuing without QQ: %v", err)
-		}
 		go func() {
 			select {
 			case <-app.Done():
@@ -523,7 +515,6 @@ func (a *Agent) Run(ctx context.Context) error {
 			}
 		}
 		a.providerApp.Store(nil)
-		a.stopQQBot()
 		a.stopOneBot()
 		stop()
 		_ = app.Close()
@@ -570,7 +561,6 @@ func (a *Agent) writeRelayFrame(conn *websocket.Conn, frame []byte) error {
 
 func (a *Agent) forward(raw json.RawMessage) {
 	a.notifyOneBot(raw)
-	a.notifyQQBot(raw)
 	var m map[string]json.RawMessage
 	if json.Unmarshal(raw, &m) != nil {
 		return

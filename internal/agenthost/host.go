@@ -17,7 +17,6 @@ import (
 	"github.com/CyL-Cly/CodexRM-Agent/internal/clientconfig"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/desktop"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/installation"
-	"github.com/CyL-Cly/CodexRM-Agent/internal/qqbot"
 	"github.com/CyL-Cly/CodexRM-Agent/internal/release"
 	"github.com/CyL-Cly/CodexRM-Server/updater"
 )
@@ -42,9 +41,6 @@ type Host struct {
 	wxRelayMu              sync.Mutex
 	wxTaskWG               sync.WaitGroup
 	wxInstanceMu           sync.Mutex
-	qqMu                   sync.Mutex
-	qqScan                 *qqBotScan
-	qqBind                 func(context.Context, func(string) error) (qqbot.Credentials, error)
 	wxScanMu               sync.Mutex
 	wxScans                map[int64]wxLoginScan
 	wxActive               *agent.Agent
@@ -76,13 +72,10 @@ func New(path, installDir string, config clientconfig.Connection, base agent.Con
 	if base.ProviderDir == "" {
 		base.ProviderDir = filepath.Dir(path)
 	}
-	if qqBotSupported {
-		base.QQBotSettingsPath = filepath.Join(filepath.Dir(path), "qqbot.json")
-	}
 	if runtime.GOOS == "linux" {
 		base.OneBotSettingsPath = filepath.Join(filepath.Dir(path), "onebot.json")
 	}
-	return &Host{qqBind: qqbot.Bind, path: path, installDir: installDir, config: config, base: base, version: 1, changed: make(chan struct{}, 1), updateWake: make(chan struct{}, 1), openBrowser: desktop.OpenBrowser, newUpdater: updater.New, startUpdate: func(plan *updater.Plan) error { return plan.StartHelper() }}, nil
+	return &Host{path: path, installDir: installDir, config: config, base: base, version: 1, changed: make(chan struct{}, 1), updateWake: make(chan struct{}, 1), openBrowser: desktop.OpenBrowser, newUpdater: updater.New, startUpdate: func(plan *updater.Plan) error { return plan.StartHelper() }}, nil
 }
 
 func (h *Host) StateDir() string { return filepath.Dir(h.path) }

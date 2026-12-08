@@ -88,8 +88,6 @@
     init(data) {
       byId("nav-wx").hidden = data.wxSupported !== true;
       byId("overview-wx").hidden = data.wxSupported !== true;
-      byId("nav-qq").hidden = data.qqBotSupported !== true && data.oneBotSupported !== true;
-      byId("nav-qqbot").hidden = data.qqBotSupported !== true;
       byId("nav-onebot").hidden = data.oneBotSupported !== true;
       byId("overview-onebot").hidden = data.oneBotSupported !== true;
       byId("nav-phone-transfers").hidden = data.phoneTransfersSupported !== true;

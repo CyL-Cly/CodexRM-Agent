@@ -97,12 +97,6 @@ func (h *Host) SettingsURL() (string, error) {
 	mux.HandleFunc("/api/devices/", h.devices)
 	mux.HandleFunc("POST /api/providers/{action}", h.providerSettings)
 	h.registerPhoneTransferRoutes(mux)
-	if qqBotSupported {
-		mux.HandleFunc("GET /api/qqbot", h.qqBotSettings)
-		mux.HandleFunc("POST /api/qqbot/scan", h.qqBotStartScan)
-		mux.HandleFunc("DELETE /api/qqbot/scan", h.qqBotCancelScan)
-		mux.HandleFunc("DELETE /api/qqbot", h.qqBotUnbind)
-	}
 	if oneBotSupported {
 		mux.HandleFunc("/api/onebot", h.oneBotSettings)
 		mux.HandleFunc("POST /api/onebot/test", h.oneBotTest)
@@ -311,7 +305,7 @@ func (h *Host) snapshot() map[string]any {
 			}
 		}
 	}
-	return map[string]any{"allowFileManagement": fileManagement, "server": server, "enrollmentKeySet": keySet, "updatePending": pending, "updateStatus": updateStatus, "updateMode": h.updateMode(), "status": status, "state": connection.State, "error": connection.Error, "lastConnectedAt": connection.LastConnectedAt, "nextRetryAt": connection.NextRetryAt, "version": release.VersionName, "packaged": installation.IsPackaged(), "wxSupported": wxSupported, "oneBotSupported": oneBotSupported, "qqBotSupported": qqBotSupported}
+	return map[string]any{"allowFileManagement": fileManagement, "server": server, "enrollmentKeySet": keySet, "updatePending": pending, "updateStatus": updateStatus, "updateMode": h.updateMode(), "status": status, "state": connection.State, "error": connection.Error, "lastConnectedAt": connection.LastConnectedAt, "nextRetryAt": connection.NextRetryAt, "version": release.VersionName, "packaged": installation.IsPackaged(), "wxSupported": wxSupported, "oneBotSupported": oneBotSupported}
 }
 
 func (h *Host) settings(w http.ResponseWriter, r *http.Request) {
