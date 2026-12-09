@@ -359,16 +359,23 @@ func (a *Agent) runDirect(relayCtx context.Context, app *appserver.Client, conn 
 	}
 	link, err := prepared.Connect(attempt, remote, d.ready, func() error { return signal(protocol.P2P(protocol.P2PKindReady, d.id)) })
 	if err != nil {
-		if errors.Is(err, p2p.ErrDualUnpredictableNAT) {
-			stop.Reason = protocol.P2PReasonDualUnpredictableNAT
+		report := prepared.AttemptReport()
+		reason := report.FailureCode()
+		switch {
+		case errors.Is(err, p2p.ErrDualUnpredictableNAT):
+			reason = protocol.P2PReasonDualUnpredictableNAT
+			stop.Reason = reason
+		case errors.Is(err, p2p.ErrNoPeerCandidate):
+			reason = "no_peer_candidate"
 		}
-		log.Printf("p2p negotiate: %v state=%s", err, prepared.State())
+		log.Printf("p2p negotiate failed: reason=%s detail=%s %s", reason, report.FailureCode(), report)
 		return
 	}
 	if !p2p.DirectReady(prepared.State()) {
 		log.Printf("p2p negotiate: control stream not ready, state=%s", prepared.State())
 		return
 	}
+	log.Printf("p2p attempt: %s", prepared.AttemptReport())
 	defer link.Close()
 	select {
 	case <-attempt.Done():
