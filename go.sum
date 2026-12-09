@@ -1,5 +1,7 @@
 github.com/CyL-Cly/CodexRM-Server v0.0.0-20261209003354-72f5a47e478c h1:/GtQMLnSeSR2y2F/ryORreRC23y1uxd55iqlATAf+iY=
 github.com/CyL-Cly/CodexRM-Server v0.0.0-20261209003354-72f5a47e478c/go.mod h1:28Gsv8XGtTA+UPrMKCDgaRnG3wFJBovWuXNJo7SNPS4=
+github.com/CyL-Cly/CodexRM-Server v0.0.0-20261209010330-ee9adbf85a11 h1:sArsGGRgijP6LPKjpQjJ91fd3FC2q7Mad+KRP4LYg0c=
+github.com/CyL-Cly/CodexRM-Server v0.0.0-20261209010330-ee9adbf85a11/go.mod h1:28Gsv8XGtTA+UPrMKCDgaRnG3wFJBovWuXNJo7SNPS4=
 github.com/Microsoft/go-winio v0.6.2 h1:F2VQgta7ecxGYO8k3ZZz3RS8fVIXVxONVUPlNERoyfY=
 github.com/Microsoft/go-winio v0.6.2/go.mod h1:yd8OoFMLzJbo9gZq8j5qaps8bJ9aShtEA8Ipt1oGCvU=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
