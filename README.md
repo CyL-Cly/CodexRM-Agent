@@ -1,5 +1,8 @@
 # CodexRM Agent
 
+> [!IMPORTANT]
+> **CodexRM-Agent 已迁移到 [CodexRM 主仓库](https://github.com/CyL-Cly/CodexRM)。** 后续开发、问题反馈和发布请转到主仓库，组件说明见 [CodexRM 文档](https://github.com/CyL-Cly/CodexRM/blob/main/docs/agent.md)。本仓库保留历史提交、标签和旧 Go 模块版本供兼容使用，不再接收新改动。
+
 Windows / Linux 连接器：负责连接 Codex、本机设置页、安装和更新，以及 Linux 的 OneBot 11 与微信机器人。Android 本机 Codex 通过 `agent/` 包复用同一实现。
 
 ## Agent CLI（Windows / Linux）
